@@ -1,0 +1,1092 @@
+diff --git a/aion-chat/ai_providers.py b/aion-chat/ai_providers.py
+index a7ca79d..4000264 100644
+--- a/aion-chat/ai_providers.py
++++ b/aion-chat/ai_providers.py
+@@ -21,6 +21,8 @@ from config import get_key, MODELS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS
+ import antigravity_cli
+ from system_logs import logged_ai_call, record_cli_prompt, record_sent_messages
+ import antigravity_acp
++import codebuddy_cli
++import codebuddy_acp
+ from codex_app_server import (
+     CodexAppServerEvent,
+     build_codex_app_server_command,
+@@ -39,6 +41,7 @@ _ANTIGRAVITY_TIMEOUT_NOTICE_RE = re.compile(
+     r"(?:\r?\n)*Error:\s*timed out waiting for response\s*$",
+     re.IGNORECASE,
+ )
++_CODEBUDDY_DEFAULT_PRINT_TIMEOUT = "10m"
+ MODEL_RAW_RESPONSE_DIR = DATA_DIR / "model_raw_responses"
+ MODEL_RAW_RESPONSE_RETENTION_SECONDS = 3 * 24 * 60 * 60
+ # 每次中转站调用一行轻量统计，用来判断 token 与正文是否成比例。
+@@ -186,6 +189,15 @@ def _antigravity_print_timeout(meta: dict | None) -> str:
+     return _ANTIGRAVITY_DEFAULT_PRINT_TIMEOUT
+ 
+ 
++def _codebuddy_print_timeout(meta: dict | None) -> str:
++    if not isinstance(meta, dict):
++        return _CODEBUDDY_DEFAULT_PRINT_TIMEOUT
++    value = str(meta.get("codebuddy_print_timeout") or "").strip()
++    if value and _ANTIGRAVITY_PRINT_TIMEOUT_RE.fullmatch(value):
++        return value
++    return _CODEBUDDY_DEFAULT_PRINT_TIMEOUT
++
++
+ def _strip_antigravity_timeout_notice(text: str) -> str:
+     if not text:
+         return text
+@@ -1584,7 +1596,7 @@ def model_chat_idle_timeout(model_key: str) -> float | None:
+     if not model_key:
+         return None
+     cfg = MODELS.get(resolve_model_key(model_key), {})
+-    return _ANTIGRAVITY_CHAT_IDLE_TIMEOUT if cfg.get('provider') in ('antigravity_cli', 'antigravity_acp') else None
++    return _ANTIGRAVITY_CHAT_IDLE_TIMEOUT if cfg.get('provider') in ('antigravity_cli', 'antigravity_acp', 'codebuddy_cli') else None
+ 
+ 
+ def prepare_image_context_attachment(attachment) -> str:
+@@ -2466,6 +2478,75 @@ async def call_antigravity_acp(messages, model, meta=None):
+         yield f"[AntigravityCLI错误] ACP：{error}"
+ 
+ 
++# ── CodeBuddy CLI（ACP）────────────────────────────
++@logged_ai_call("codebuddy_cli")
++async def call_codebuddy_acp(messages, model, meta=None, *, thought_level=""):
++    """通过 CodeBuddy ACP 取回复；仅允许附件读取，禁用所有原生工具。"""
++    image_paths = _collect_cli_image_paths(messages)
++    image_numbers = {path: index for index, path in enumerate(image_paths, 1)}
++    prompt_messages = []
++    for message in messages:
++        paths = _collect_cli_image_paths([message]) if image_paths else ()
++        if paths:
++            labels = "、".join(f"图片{image_numbers[path]}" for path in paths)
++            message = {**message, "content": f"{message.get('content') or ''}\n（图片附件：{labels}）"}
++        prompt_messages.append(message)
++    prompt = _build_cli_prompt(prompt_messages, include_image_refs=False, include_audio_refs=False)
++    if not thought_level:
++        thought_level = get_codex_reasoning_effort(model) or ""
++    if meta is not None:
++        meta["reasoning_effort"] = thought_level or "default"
++    yield f"{CLI_STATUS_PREFIX}正在回复…"
++    try:
++        timeout = codebuddy_cli._timeout_seconds(_codebuddy_print_timeout(meta))
++        async with aclosing(codebuddy_acp.stream(
++            prompt, model, image_paths, thought_level=thought_level or "", timeout=timeout,
++        )) as events:
++            async for kind, data in events:
++                if kind == 'text':
++                    yield data
++                    continue
++                if kind == 'thought' and meta is not None:
++                    meta['reasoning_content'] = meta.get('reasoning_content', '') + data
++                elif kind == 'usage' and data:
++                    _apply_codex_usage_meta(meta, data)
++                yield StreamActivity()
++    except (codebuddy_cli.CodeBuddyError, OSError) as error:
++        yield f"[CodeBuddy错误] ACP：{error}"
++
++
++async def call_codebuddy_sentinel(
++    prompt: str,
++    *,
++    model: str,
++    thought_level: str = "",
++    image_b64: str | None = None,
++    mime_type: str = "image/jpeg",
++    timeout: int = 60,
++) -> str:
++    """Run one isolated CodeBuddy ACP sentinel turn (text or vision)."""
++    if not codebuddy_cli.find_binary():
++        raise RuntimeError("未找到 codebuddy CLI，无法使用本机 CodeBuddy 哨兵线路")
++    inline_images = ({"mimeType": mime_type, "data": image_b64},) if image_b64 else ()
++    chunks = []
++    try:
++        async with aclosing(codebuddy_acp.stream(
++            prompt, model, inline_images=inline_images,
++            thought_level=thought_level or "", timeout=max(1, int(timeout)),
++        )) as events:
++            async for kind, data in events:
++                if kind == 'text':
++                    chunks.append(data)
++    except codebuddy_cli.CodeBuddyError as error:
++        if '超时' in str(error):
++            raise TimeoutError(f"{model} 哨兵调用超过 {timeout} 秒") from error
++        raise RuntimeError(str(error)) from error
++    text = ''.join(chunks).strip()
++    if not text:
++        raise RuntimeError("CodeBuddy 哨兵未返回正文")
++    return text
++
++
+ # ── Codex CLI ─────────────────────────────────────
+ def _resolve_codex_cli() -> tuple[str, str]:
+     """定位 Codex CLI，返回 (launcher, target)。
+@@ -3279,6 +3360,9 @@ async def stream_ai(messages: list, model_key: str, meta: dict | None = None, te
+         elif cfg["provider"] in ("antigravity_cli", "antigravity_acp"):
+             async for chunk in call_antigravity_acp(normalized, cfg["model"], meta):
+                 yield chunk
++        elif cfg["provider"] == "codebuddy_cli":
++            async for chunk in call_codebuddy_acp(normalized, cfg["model"], meta):
++                yield chunk
+         elif cfg["provider"] == "codex_cli":
+             async for chunk in call_codex_cli(normalized, cfg["model"], meta, temperature, max_tokens,
+                                               include_audio=bool(cfg.get("audio"))):
+diff --git a/aion-chat/camera.py b/aion-chat/camera.py
+index 23ac14b..790d3ed 100644
+--- a/aion-chat/camera.py
++++ b/aion-chat/camera.py
+@@ -1485,6 +1485,7 @@ confidence 按画面清晰度填写。call_core 为 true 时填写 core_reason 
+         sentinel_model = scfg["model"]
+         provider_label = {
+             "codex": "Codex 登录态",
++            "codebuddy_cli": "CodeBuddy 登录态",
+             "vertex": "Vertex ADC",
+             "openai_compatible": "OpenAI兼容",
+             "gemini": "Gemini",
+diff --git a/aion-chat/codex_reasoning.py b/aion-chat/codex_reasoning.py
+index 4475f56..b7b0802 100644
+--- a/aion-chat/codex_reasoning.py
++++ b/aion-chat/codex_reasoning.py
+@@ -1,26 +1,35 @@
+-"""Per-companion, per-model effort choices for Codex companion chat."""
++"""Per-companion, per-model effort choices for local CLI companion chat."""
+ 
+ import contextvars
+ import shutil
+ from contextlib import contextmanager
+-
+ import config
+ 
+ 
+ CHAT_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
++CLI_EFFORT_PROVIDERS = ("codex_cli", "codebuddy_cli")
+ _actor = contextvars.ContextVar("codex_chat_actor", default="aion")
+ _snapshot = contextvars.ContextVar("codex_chat_effort_snapshot", default=None)
+ 
+ 
+-def codex_model_id(model_key: str | None) -> str:
++def _effort_route(model_key: str | None) -> tuple[str, str]:
+     key = str(model_key or "").strip()
+     route = config.MODELS.get(key) or config.MODELS.get(config.MODEL_KEY_ALIASES.get(key, ""))
+-    if route and route.get("provider") == "codex_cli":
+-        return str(route.get("model") or "")
++    if route and route.get("provider") in CLI_EFFORT_PROVIDERS:
++        return str(route.get("provider") or ""), str(route.get("model") or "")
+     for route in config.MODELS.values():
+-        if route.get("provider") == "codex_cli" and route.get("model") == key:
+-            return key
+-    return ""
++        if route.get("provider") in CLI_EFFORT_PROVIDERS and route.get("model") == key:
++            return str(route.get("provider") or ""), key
++    return "", ""
++
++
++def cli_model_id(model_key: str | None) -> str:
++    return _effort_route(model_key)[1]
++
++
++def codex_model_id(model_key: str | None) -> str:
++    provider, model = _effort_route(model_key)
++    return model if provider == "codex_cli" else ""
+ 
+ 
+ def get_codex_reasoning_capabilities() -> dict:
+@@ -42,6 +51,31 @@ def supported_codex_efforts(model_key: str | None, capabilities: dict | None = N
+     return [value for value in row.get("efforts", []) if value in CHAT_REASONING_EFFORTS]
+ 
+ 
++def supported_codebuddy_efforts(model_key: str | None) -> list[str]:
++    provider, _ = _effort_route(model_key)
++    if provider != "codebuddy_cli":
++        return []
++    key = str(model_key or "").strip()
++    route = config.MODELS.get(key) or config.MODELS.get(config.MODEL_KEY_ALIASES.get(key, ""))
++    if not route:
++        route = next(
++            (item for item in config.MODELS.values()
++             if item.get("provider") == "codebuddy_cli" and item.get("model") == key),
++            {},
++        )
++    levels = route.get("thought_levels") or []
++    return [str(value).lower() for value in levels if str(value).lower() in CHAT_REASONING_EFFORTS]
++
++
++def supported_cli_efforts(model_key: str | None, capabilities: dict | None = None) -> list[str]:
++    provider, _ = _effort_route(model_key)
++    if provider == "codex_cli":
++        return supported_codex_efforts(model_key, capabilities)
++    if provider == "codebuddy_cli":
++        return supported_codebuddy_efforts(model_key)
++    return []
++
++
+ def _choices(cfg: dict, actor: str) -> dict:
+     values = cfg.get(f"{actor}_efforts")
+     if not isinstance(values, dict):
+@@ -53,11 +87,11 @@ def _choices(cfg: dict, actor: str) -> dict:
+ 
+ 
+ def selected_codex_effort(cfg: dict, actor: str, model_key: str | None) -> str:
+-    model = codex_model_id(model_key)
++    model = cli_model_id(model_key)
+     value = _choices(cfg, actor).get(model)
+     if value is None:
+         return "default"
+-    return value if value in supported_codex_efforts(model_key) else "default"
++    return value if value in supported_cli_efforts(model_key) else "default"
+ 
+ 
+ def public_codex_effort_config(cfg: dict) -> dict:
+@@ -71,12 +105,14 @@ def public_codex_effort_config(cfg: dict) -> dict:
+ 
+ def update_codex_effort(cfg: dict, actor: str, effort: str, model_key: str | None = None) -> None:
+     key = model_key or cfg.get(f"{actor}_model")
+-    model = codex_model_id(key)
++    provider, model = _effort_route(key)
+     if not model:
+-        raise ValueError("思考强度仅支持 Codex 聊天模型")
++        raise ValueError("思考强度仅支持 Codex 或 CodeBuddy 聊天模型")
+     value = str(effort or "").strip().lower()
+-    if value != "default" and value not in supported_codex_efforts(key):
+-        raise ValueError("当前 Codex 模型不支持所选思考强度")
++    if value != "default":
++        allowed = supported_codex_efforts(key) if provider == "codex_cli" else supported_codebuddy_efforts(key)
++        if value not in allowed:
++            raise ValueError("当前模型不支持所选思考强度")
+     choices = _choices(cfg, actor)
+     if value == "default":
+         choices.pop(model, None)
+@@ -130,7 +166,10 @@ def get_codex_reasoning_effort(model: str) -> str | None:
+         choices = _choices(load_chatroom_config(), actor)
+     else:
+         choices = snapshot.get(actor, {})
+-    value = choices.get(codex_model_id(model))
++    model_id = cli_model_id(model)
++    if not model_id:
++        return None
++    value = choices.get(model_id)
+     if value is None:
+         return None
+-    return value if value in supported_codex_efforts(model) else None
++    return value if value in supported_cli_efforts(model) else None
+diff --git a/aion-chat/config.py b/aion-chat/config.py
+index eefcd27..66712b9 100644
+--- a/aion-chat/config.py
++++ b/aion-chat/config.py
+@@ -178,6 +178,19 @@ def _sentinel_from_registry(model_key: str, route: str) -> dict | None:
+             "use_openai": False,
+             "ready": True,
+         }
++    if protocol == "codebuddy_cli":
++        levels = list(entry.get("thought_levels") or [])
++        thought_level = "low" if "low" in levels else (levels[0] if levels else "")
++        return {
++            "route": route,
++            "provider": "codebuddy_cli",
++            "base_url": "",
++            "api_key": "",
++            "model": model,
++            "thought_level": thought_level,
++            "use_openai": False,
++            "ready": True,
++        }
+     if protocol not in ('gemini_native', 'openai_completions'):
+         return None
+     if protocol == "gemini_native":
+@@ -515,6 +528,95 @@ def replace_antigravity_models(models: dict, *, persist: bool = False) -> None:
+             pass
+     refresh_custom_models()
+ 
++# ── CodeBuddy（CodeBuddy CLI ACP）模型 ─────────────
++# 清单由本机 codebuddy ACP 探测后缓存；这里只负责读缓存并并进线路表。
++CODEBUDDY_MODELS_PATH = DATA_DIR / "codebuddy_models.json"
++# 留空 = 全部展示；填原始模型 ID 白名单则只展示命中的模型。
++CODEBUDDY_ENABLED_MODELS = ()
++CODEBUDDY_THOUGHT_LEVELS = ("low", "medium", "high", "xhigh", "max")
++
++
++def _cb_text(value) -> str:
++    return str(value or "").strip()
++
++
++def _codebuddy_model_entries(catalog) -> dict:
++    if not isinstance(catalog, list):
++        return {}
++    allowed = CODEBUDDY_ENABLED_MODELS
++    valid = [
++        row for row in catalog
++        if isinstance(row, dict) and _cb_text(row.get("model"))
++        and (not allowed or _cb_text(row.get("model")) in allowed)
++    ]
++    name_counts: dict[str, int] = {}
++    for row in valid:
++        base = _cb_text(row.get("name")) or _cb_text(row.get("model"))
++        name_counts[base.casefold()] = name_counts.get(base.casefold(), 0) + 1
++    entries = {}
++    for row in valid:
++        model_id = _cb_text(row.get("model"))
++        base = _cb_text(row.get("name")) or model_id
++        if name_counts.get(base.casefold(), 0) > 1:
++            base_key = re.sub(r"[^a-z0-9]", "", base.casefold())
++            id_key = re.sub(r"[^a-z0-9]", "", model_id.casefold())
++            title = " ".join(
++                part.capitalize() if part.islower() else part for part in base.split()
++            )
++            if id_key == base_key:
++                base = title
++            elif id_key.startswith(base_key) and len(id_key) > len(base_key):
++                suffix = id_key[len(base_key):]
++                base = f"{title} {suffix.capitalize()}"
++            else:
++                base = f"{base} [{model_id}]"
++        levels = []
++        seen = set()
++        for effort in row.get("efforts") or []:
++            if not isinstance(effort, dict):
++                continue
++            value = _cb_text(effort.get("value")).lower()
++            if value and value in CODEBUDDY_THOUGHT_LEVELS and value not in seen:
++                seen.add(value)
++                levels.append(value)
++        key = f"CodeBuddy · {base}"
++        if key in entries:
++            continue
++        entries[key] = {
++            "provider": "codebuddy_cli", "model": model_id,
++            "thought_levels": levels,
++            "credits": _cb_text(row.get("credits")),
++            "vision": bool(row.get("vision", False)), "audio": False,
++        }
++    return entries
++
++
++def _read_codebuddy_models() -> dict:
++    try:
++        catalog = json.loads(CODEBUDDY_MODELS_PATH.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    return _codebuddy_model_entries(catalog)
++
++
++CODEBUDDY_MODELS = _read_codebuddy_models()
++
++
++def replace_codebuddy_models(catalog: list, *, persist: bool = False) -> None:
++    """用最新探测目录替换 CodeBuddy 模型表，必要时落盘成缓存。"""
++    clean = _codebuddy_model_entries(catalog)
++    CODEBUDDY_MODELS.clear()
++    CODEBUDDY_MODELS.update(clean)
++    if persist:
++        try:
++            temporary = CODEBUDDY_MODELS_PATH.with_suffix(".tmp")
++            temporary.write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
++            temporary.replace(CODEBUDDY_MODELS_PATH)
++        except OSError:
++            pass
++    refresh_custom_models()
++
++
+ MODEL_KEY_ALIASES = {
+     "Codex-Sol": "Codex-5.6-Sol",
+     "Codex-6-Sol": "Codex-6.0-Sol",
+@@ -523,7 +625,7 @@ MODEL_KEY_ALIASES = {
+ # ── Provider 协议与能力归一 ────────────────────────
+ # 协议是「怎么调」的归一表述；provider 是「调用点认的运行时名」。
+ # 两者分开，调用点只认协议，provider 名留在运行时细节里。
+-PROVIDER_PROTOCOLS = {"openai_completions", "gemini_native", "anthropic_messages", "codex_cli", "vertex_adc", "antigravity_cli"}
++PROVIDER_PROTOCOLS = {"openai_completions", "gemini_native", "anthropic_messages", "codex_cli", "vertex_adc", "antigravity_cli", "codebuddy_cli"}
+ PROVIDER_MODEL_TYPES = {"chat", "image", "embedding", "tts"}
+ PROVIDER_PROTOCOL_ALIASES = {
+     "openai": "openai_completions",
+@@ -544,6 +646,9 @@ PROVIDER_PROTOCOL_ALIASES = {
+     "agycli": "antigravity_cli",
+     "antigravity": "antigravity_cli",
+     "antigravity_cli": "antigravity_cli",
++    "codebuddy": "codebuddy_cli",
++    "codebuddy_cli": "codebuddy_cli",
++    "cbc": "codebuddy_cli",
+ }
+ 
+ 
+@@ -646,6 +751,17 @@ BUILTIN_PROVIDERS = [
+         "key_provider": "",
+         "models": [],
+     },
++    {
++        # 模型清单由本机 codebuddy ACP 探测后缓存到 data/codebuddy_models.json。
++        "id": "builtin_codebuddy",
++        "name": "CodeBuddy \u00b7 \u672c\u673a\u8ba2\u9605",
++        "protocol": "codebuddy_cli",
++        "provider": "codebuddy_cli",
++        "base_url": "",
++        "key_setting": "",
++        "key_provider": "",
++        "models": [],
++    },
+     {
+         "id": "builtin_codex",
+         "name": "Codex 本机",
+@@ -741,6 +857,39 @@ def builtin_model_source(provider: dict, overrides: dict | None = None) -> list[
+             }
+             for key, cfg in ANTIGRAVITY_MODELS.items()
+         ]
++    if provider.get("id") == "builtin_codebuddy":
++        # CodeBuddy 每个基础模型只列一项；思考档位由角色/模型配置单独选择。
++        if picked is not None:
++            rows = []
++            for item in picked:
++                if not isinstance(item, dict) or not item.get("model"):
++                    continue
++                levels = [
++                    _cb_text(value).lower() for value in (item.get("thought_levels") or [])
++                    if _cb_text(value).lower() in CODEBUDDY_THOUGHT_LEVELS
++                ]
++                rows.append({
++                    "key": str(item.get("key") or item.get("model") or ""),
++                    "model": str(item.get("model") or ""),
++                    "type": normalize_model_type(item.get("type")),
++                    "vision": bool(item.get("vision", False)),
++                    "audio": bool(item.get("audio", False)),
++                    "credits": _cb_text(item.get("credits")),
++                    "thought_levels": list(dict.fromkeys(levels)),
++                })
++            return rows
++        rows = []
++        for key, cfg in CODEBUDDY_MODELS.items():
++            rows.append({
++                "key": key,
++                "model": cfg.get("model", ""),
++                "type": "chat",
++                "vision": bool(cfg.get("vision", False)),
++                "audio": bool(cfg.get("audio", False)),
++                "credits": _cb_text(cfg.get("credits")),
++                "thought_levels": list(cfg.get("thought_levels") or []),
++            })
++        return rows
+     return picked if picked is not None else list(provider.get("models") or [])
+ 
+ 
+@@ -770,6 +919,13 @@ def _derive_builtin_models() -> dict:
+             }
+             if model.get("transport_mode"):
+                 entry["transport_mode"] = model["transport_mode"]
++            if model.get("credits"):
++                entry["credits"] = _clean_text(model["credits"])
++            if model.get("thought_levels"):
++                entry["thought_levels"] = list(dict.fromkeys(
++                    str(value).strip().lower() for value in model["thought_levels"]
++                    if str(value).strip().lower() in CODEBUDDY_THOUGHT_LEVELS
++                ))
+             if model.get("use_default_reasoning_effort") is False:
+                 entry["use_default_reasoning_effort"] = False
+                 entry["reasoning_effort"] = _clean_text(model.get("reasoning_effort")) or "high"
+@@ -830,6 +986,14 @@ def normalize_builtin_models(value) -> dict[str, list[dict]]:
+                 "audio": item.get("audio") is True,
+                 "video": item.get("video") is True,
+             }
++            levels = [
++                _clean_text(value).lower() for value in (item.get("thought_levels") or [])
++                if _clean_text(value).lower() in CODEBUDDY_THOUGHT_LEVELS
++            ]
++            if levels:
++                entry["thought_levels"] = list(dict.fromkeys(levels))
++            if _clean_text(item.get("credits")):
++                entry["credits"] = _clean_text(item["credits"])
+             # 思考档位：没显式关掉就走服务端默认，关掉了才带 reasoning_effort。
+             if item.get("use_default_reasoning_effort") is False:
+                 effort = _clean_text(item.get("reasoning_effort")).lower()
+@@ -1051,6 +1215,13 @@ def provider_registry() -> list[dict]:
+                 "video": bool(model.get("video", False)),
+                 "provider_id": provider["id"],
+             }
++            if model.get("credits"):
++                entry["credits"] = _clean_text(model["credits"])
++            if model.get("thought_levels"):
++                entry["thought_levels"] = list(dict.fromkeys(
++                    str(value).strip().lower() for value in model["thought_levels"]
++                    if str(value).strip().lower() in CODEBUDDY_THOUGHT_LEVELS
++                ))
+             if model.get("use_default_reasoning_effort") is False:
+                 entry["use_default_reasoning_effort"] = False
+                 entry["reasoning_effort"] = _clean_text(model.get("reasoning_effort")) or "high"
+@@ -1062,7 +1233,7 @@ def provider_registry() -> list[dict]:
+             "base_url": provider.get("base_url", ""),
+             "has_key": bool(_provider_api_key(provider)),
+             # Codex 走本机登录态，本来就不需要 Key；标出来，免得被误判成「缺 Key」。
+-            "requires_key": provider["protocol"] not in ("codex_cli", "vertex_adc", "antigravity_cli"),
++            "requires_key": provider["protocol"] not in ("codex_cli", "vertex_adc", "antigravity_cli", "codebuddy_cli"),
+             "enabled": disabled_map.get(provider["id"], True),
+             "builtin": True,
+             "key_setting": provider.get("key_setting", ""),
+@@ -1152,6 +1323,7 @@ def resolve_model_entry(model_key: str | None) -> dict | None:
+                 "vision": bool(model.get("vision", False)),
+                 "audio": bool(model.get("audio", False)),
+                 "video": bool(model.get("video", False)),
++                "thought_levels": list(model.get("thought_levels") or []),
+             }
+     return None
+ 
+diff --git a/aion-chat/main.py b/aion-chat/main.py
+index e2520d3..eaa2f00 100644
+--- a/aion-chat/main.py
++++ b/aion-chat/main.py
+@@ -41,6 +41,7 @@ from active_window_state import restore_active_windows
+ from agy_usage import UsageMonitor, monitor as agy_usage_monitor
+ from antigravity_acp import shutdown as shutdown_antigravity_acp
+ from antigravity_cli import update_loop as agy_update_loop
++from codebuddy_acp import shutdown as shutdown_codebuddy_acp
+ from codex_app_server import query_codex_quota
+ from ws import manager
+ from system_logs import router as system_logs_router
+@@ -269,6 +270,7 @@ async def lifespan(app: FastAPI):
+     finally:
+         await stop_peer_dm()
+         await shutdown_antigravity_acp()
++        await shutdown_codebuddy_acp()
+         qq_social_task.cancel()
+         agy_update_task.cancel()
+         await asyncio.gather(qq_social_task, agy_update_task, return_exceptions=True)
+diff --git a/aion-chat/memory.py b/aion-chat/memory.py
+index f7c62f1..9006b4f 100644
+--- a/aion-chat/memory.py
++++ b/aion-chat/memory.py
+@@ -631,12 +631,17 @@ async def _vertex_sentinel(model, payload, timeout):
+ @logged_ai_call(lambda args: 'sentinel_vision' if args.get('img_b64') is not None else 'sentinel_text')
+ async def _sentinel_attempt(scfg, prompt, timeout, *, img_b64=None, mime_type='image/jpeg', use_chat_slot=True):
+     from ai_providers import (GEMINI_SAFETY_SETTINGS,
+-                              _openai_chat_completions_url, call_codex_sentinel)
++                              _openai_chat_completions_url, call_codebuddy_sentinel, call_codex_sentinel)
+ 
+     model = scfg['model']
+     if scfg.get('provider') == 'codex':
+         image = {'image_b64': img_b64, 'mime_type': mime_type} if img_b64 is not None else {}
+         return await call_codex_sentinel(prompt, model=model, timeout=timeout, use_chat_slot=use_chat_slot, **image)
++    if scfg.get('provider') == 'codebuddy_cli':
++        image = {'image_b64': img_b64, 'mime_type': mime_type} if img_b64 is not None else {}
++        return await call_codebuddy_sentinel(
++            prompt, model=model, thought_level=scfg.get('thought_level') or '', timeout=timeout, **image,
++        )
+     if scfg.get('use_openai'):
+         url = _openai_chat_completions_url(scfg['base_url'])
+         headers = {'Authorization': f"Bearer {scfg['api_key']}"}
+diff --git a/aion-chat/qq_social/context.py b/aion-chat/qq_social/context.py
+index 6946145..a2e2822 100644
+--- a/aion-chat/qq_social/context.py
++++ b/aion-chat/qq_social/context.py
+@@ -13,7 +13,7 @@ from pathlib import Path
+ from external_memories import ExternalReply
+ 
+ HOME = Path(__file__).resolve().parents[1]
+-QQ_PROVIDERS = ('codex_cli','antigravity_acp','custom_openai','gemini','vertex','siliconflow','aipro')
++QQ_PROVIDERS = ('codex_cli','antigravity_acp','codebuddy_cli','custom_openai','gemini','vertex','siliconflow','aipro')
+ 
+ 
+ @dataclass
+diff --git a/aion-chat/routes/settings.py b/aion-chat/routes/settings.py
+index 939edf5..970cc30 100644
+--- a/aion-chat/routes/settings.py
++++ b/aion-chat/routes/settings.py
+@@ -29,6 +29,8 @@ from ws import manager
+ import elevenlabs_tts
+ import antigravity_cli
+ from config import ANTIGRAVITY_MODELS, replace_antigravity_models
++import codebuddy_cli
++from config import CODEBUDDY_MODELS, replace_codebuddy_models
+ from asr import ASR_FIELDS, normalize_asr_settings
+ from image_gen import (
+     get_image_gen_presets,
+@@ -43,6 +45,15 @@ RELAY_MODEL_PROVIDERS = {"aipro", "custom_openai"}
+ 
+ # ── 模型列表 ──────────────────────────────────────
+ _agy_catalog_refresh = None
++_codebuddy_catalog_refresh = None
++
++
++async def _refresh_codebuddy_catalog():
++    try:
++        catalog = await codebuddy_cli.discover_models()
++        replace_codebuddy_models(catalog, persist=True)
++    except (codebuddy_cli.CodeBuddyError, OSError, TimeoutError) as error:
++        print(f"[CodeBuddy models] {error}")
+ 
+ 
+ async def _refresh_agy_catalog():
+@@ -196,6 +207,10 @@ async def probe_provider(body: ProviderProbeRequest):
+     model = (body.model if body.model is not None else saved_model).strip()
+     if protocol == "codex_cli":
+         return {"ok": True, "detail": "使用本机 Codex 登录态，无需联网探测"}
++    if protocol == "codebuddy_cli":
++        if not codebuddy_cli.find_binary():
++            return {"ok": False, "detail": "未找到 codebuddy CLI，请先安装 CodeBuddy Code"}
++        return {"ok": True, "detail": "使用本机 CodeBuddy 登录态，无需联网探测"}
+     if protocol == "vertex_adc":
+         try:
+             from vertex_adc import vertex_endpoint
+@@ -556,6 +571,26 @@ async def fetch_provider_models(body: ProviderModelsRequest):
+             return {"models": [], "error": "本机 agy 没有返回可用模型，先在终端确认 agy 已登录"}
+         return {"models": agy_rows, "error": ""}
+ 
++    if protocol == "codebuddy_cli":
++        try:
++            catalog = await asyncio.wait_for(codebuddy_cli.discover_models(force=True), timeout=30)
++        except Exception as exc:
++            return {"models": [], "error": "CodeBuddy 探测失败（" + type(exc).__name__ + "）：" + str(exc)[:160]}
++        replace_codebuddy_models(catalog, persist=True)
++        cb_rows = [
++            {
++                "id": item["model"],
++                "label": str(item.get("name") or ""),
++                "type": "chat",
++                "owned_by": "codebuddy",
++            }
++            for item in catalog
++            if isinstance(item, dict) and item.get("model")
++        ]
++        if not cb_rows:
++            return {"models": [], "error": "本机 CodeBuddy 没有返回可用模型，先在终端确认已登录"}
++        return {"models": cb_rows, "error": ""}
++
+     if protocol == "codex_cli":
+         from ai_providers import refresh_codex_model_cache
+ 
+@@ -661,13 +696,17 @@ async def list_provider_models():
+ 
+ @router.get("/api/models")
+ async def list_models():
+-    from codex_reasoning import supported_codex_efforts, get_codex_reasoning_capabilities
+-    global _agy_catalog_refresh
++    from codex_reasoning import supported_cli_efforts, get_codex_reasoning_capabilities
++    global _agy_catalog_refresh, _codebuddy_catalog_refresh
+     # agy models takes seconds: serve the saved catalog and refresh it in the background.
+     if antigravity_cli.catalog_due() and (_agy_catalog_refresh is None or _agy_catalog_refresh.done()):
+         _agy_catalog_refresh = asyncio.create_task(_refresh_agy_catalog())
+     if not ANTIGRAVITY_MODELS and _agy_catalog_refresh:
+         await asyncio.shield(_agy_catalog_refresh)  # First run has no saved catalog yet.
++    if codebuddy_cli.catalog_due() and (_codebuddy_catalog_refresh is None or _codebuddy_catalog_refresh.done()):
++        _codebuddy_catalog_refresh = asyncio.create_task(_refresh_codebuddy_catalog())
++    if not CODEBUDDY_MODELS and _codebuddy_catalog_refresh:
++        await asyncio.shield(_codebuddy_catalog_refresh)
+     refresh_codex_models()
+     visible = list(iter_visible_models())
+     capabilities = await asyncio.to_thread(get_codex_reasoning_capabilities) if any(
+@@ -683,7 +722,8 @@ async def list_models():
+             "transport_mode": "safe_live",
+             "supports_safe_live": True,
+             "model": v.get("model", ""),
+-            "reasoning_efforts": supported_codex_efforts(k, capabilities),
++            "credits": str(v.get("credits") or ""),
++            "reasoning_efforts": supported_cli_efforts(k, capabilities),
+         }
+         for k, v in visible
+     ]
+diff --git a/aion-chat/schedule.py b/aion-chat/schedule.py
+index 3c9cf9f..158571e 100644
+--- a/aion-chat/schedule.py
++++ b/aion-chat/schedule.py
+@@ -62,7 +62,7 @@ from wechat_bridge import (
+ )
+ 
+ log = logging.getLogger("schedule")
+-BACKGROUND_CLI_META = {"antigravity_print_timeout": "90s"}
++BACKGROUND_CLI_META = {"antigravity_print_timeout": "90s", "codebuddy_print_timeout": "90s"}
+ 
+ 
+ def proactive_monitor_card_title(actor_name: str, snapshot_attachment) -> str:
+diff --git a/aion-chat/static/characters.html b/aion-chat/static/characters.html
+index 3837520..dd63f8b 100644
+--- a/aion-chat/static/characters.html
++++ b/aion-chat/static/characters.html
+@@ -42,7 +42,7 @@
+         <div id="characterEffortField" hidden>
+           <label class="character-field" for="characterEffort">思考强度</label>
+           <select id="characterEffort" class="form-input" aria-describedby="characterEffortHelp"></select>
+-          <p id="characterEffortHelp" class="character-meta">仅用于该角色的当前 Codex 模型，与桌面 Codex 独立。选择后点击右上角保存，下一次回复生效。</p>
++          <p id="characterEffortHelp" class="character-meta">仅用于该角色的当前 Codex 或 CodeBuddy 模型；Codex 与桌面 Codex 独立，CodeBuddy 使用本机 CLI 登录态。选择后点击右上角保存，下一次回复生效。</p>
+         </div>
+       </section>
+       <a class="character-link" id="characterWorldbookLink">高级世界书<span aria-hidden="true">↗</span></a>
+@@ -57,7 +57,7 @@
+ <script src="/static/common.js"></script>
+ <script src="/static/appearance.js?v=20261122-trial-c13"></script>
+ <script src="/static/character-avatar.js?v=20261111"></script>
+-<script src="/static/model-picker.js?v=20261118"></script>
++<script src="/static/model-picker.js?v=yyh-1216-credits2"></script>
+ <script src="/static/image-anchors.js?v=20261111"></script>
+ <!-- <script src="/static/character-media.js?v=20261111"></script> -->
+ <script src="/static/characters.js?v=20261204"></script>
+diff --git a/aion-chat/static/characters.js b/aion-chat/static/characters.js
+index d91a321..2688491 100644
+--- a/aion-chat/static/characters.js
++++ b/aion-chat/static/characters.js
+@@ -7,6 +7,11 @@ let charactersLoaded = false, charactersLoading = false, charactersLeaving = fal
+ let characterRole = null, characterTab = 'profile', characterSaving = false;
+ let characterAvatarBinding = null, characterModelPicker = null;
+ function characterModelLabel(model) { return ModelPicker.label(model); }
++function characterModelSupportsEffort(model) {
++  if (!model) return false;
++  if (model.provider === 'codex_cli') return true;
++  return model.provider === 'codebuddy_cli' && Array.isArray(model.reasoning_efforts) && model.reasoning_efforts.length > 0;
++}
+ function characterName(role) { return role === 'aion' ? charactersWorldbook.ai_name || ActorNames.get('aion') : charactersConfig.connor_name || ActorNames.get('connor'); }
+ function characterDirty(role) {
+   const draft = characterDrafts[role];
+@@ -47,7 +52,7 @@ function characterPayload(role) {
+   const draft = characterDrafts[role], payload = {};
+   if (draft.model !== draft.initialModel) payload[role + '_model'] = draft.model;
+   const model = charactersModels.find(item => item.key === draft.model);
+-  if (model?.provider === 'codex_cli' && draft.effort !== draft.initialEffort) {
++  if (characterModelSupportsEffort(model) && draft.effort !== draft.initialEffort) {
+     payload[role + '_effort'] = draft.effort;
+     payload[role + '_effort_model'] = draft.model;
+   }
+@@ -68,7 +73,7 @@ function characterUpdateSave() {
+ }
+ function characterRenderEffort() {
+   const draft = characterDrafts[characterRole], model = charactersModels.find(item => item.key === draft.model);
+-  document.getElementById('characterEffortField').hidden = model?.provider !== 'codex_cli';
++  document.getElementById('characterEffortField').hidden = !characterModelSupportsEffort(model);
+   const select = document.getElementById('characterEffort');
+   select.replaceChildren();
+   const labels = { default: '模型默认', none: '不思考（none）', minimal: '最低（minimal）', low: '低（low）', medium: '中（medium）', high: '高（high）', xhigh: '极高（xhigh）', max: '最高（max）' };
+diff --git a/aion-chat/static/chat.html b/aion-chat/static/chat.html
+index 231d5c6..0cfbf36 100644
+--- a/aion-chat/static/chat.html
++++ b/aion-chat/static/chat.html
+@@ -3,7 +3,7 @@
+ <head>
+ <script src="/static/actor-names.js"></script>
+ <link rel="stylesheet" href="/static/model-picker.css?v=yyh-1214-label">
+-<script src="/static/model-picker.js?v=yyh-1214-label"></script>
++<script src="/static/model-picker.js?v=yyh-1216-credits2"></script>
+ <script src="/static/appearance.js?v=20261214-wallpaper"></script>
+ <meta charset="UTF-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+diff --git a/aion-chat/static/chatroom.html b/aion-chat/static/chatroom.html
+index 308c56d..81dc5c8 100644
+--- a/aion-chat/static/chatroom.html
++++ b/aion-chat/static/chatroom.html
+@@ -3,7 +3,7 @@
+ <head>
+ <script src="/static/actor-names.js"></script>
+ <link rel="stylesheet" href="/static/model-picker.css?v=yyh-1214-label">
+-<script src="/static/model-picker.js?v=yyh-1214-label"></script>
++<script src="/static/model-picker.js?v=yyh-1216-credits2"></script>
+ <script src="/static/appearance.js?v=20261214-wallpaper"></script>
+ <script>
+   const manageParams = new URLSearchParams(location.search);
+diff --git a/aion-chat/static/model-picker.js b/aion-chat/static/model-picker.js
+index 7153218..2781372 100644
+--- a/aion-chat/static/model-picker.js
++++ b/aion-chat/static/model-picker.js
+@@ -2,17 +2,31 @@
+   'use strict';
+ 
+   const bindings = new WeakMap();
+-  const providerNames = { codex_cli: 'Codex 本机', gemini: 'AIS 官方', gemini_free: 'Gemini Free', siliconflow: '硅基流动', vertex: 'Vertex', antigravity_cli: 'AGY · 本机订阅' };
++  const providerNames = { codex_cli: 'Codex 本机', gemini: 'AIS 官方', gemini_free: 'Gemini Free', siliconflow: '硅基流动', vertex: 'Vertex', antigravity_cli: 'AGY · 本机订阅', codebuddy_cli: 'CodeBuddy · 本机订阅' };
+   const route = model => model.route_name || providerNames[model.provider] || model.provider || '其他线路';
+-  const effortNames = { Low: '低', Medium: '中', High: '高' };
++  const effortNames = { Low: '低', Medium: '中', High: '高', 'X-High': '超高', Max: '最大' };
+   function shortName(key, model = '') {
+     const name = String(key || '').trim() || String(model || '').trim();
+     return name.replace(/^(?:custom_route_|builtin_)[^:]+::/, '')
+       .replace(/^(?:AGY ACP|ACP) · /, 'AGY · ')
++      .replace(/^CodeBuddy · /, '')
++      .replace(/^(.+) \((Low|Medium|High|X-High|Max)\)$/, (_, base, level) =>
++        `${base} · ${effortNames[level]}`)
+       .replace(/^(AGY · .+) \((Low|Medium|High)\)$/, (_, base, level) =>
+         `${base} ${effortNames[level]}`);
+   }
+-  const label = model => model ? `${shortName(model.model, model.key)} · ${route(model)}` : '请选择模型';
++  function modelName(model) {
++    const isCodeBuddy = model && (model.provider === 'codebuddy_cli' || model.protocol === 'codebuddy_cli');
++    const nameSource = isCodeBuddy
++      ? (String(model.display_name || '').trim() || String(model.key || '').trim())
++      : '';
++    const name = nameSource
++      ? shortName(nameSource, model.model)
++      : shortName(model.model, model.key);
++    const credits = isCodeBuddy ? String(model.credits || '').trim() : '';
++    return credits ? `${name} · ${credits}` : name;
++  }
++  const label = model => model ? `${modelName(model)} · ${route(model)}` : '请选择模型';
+   function optionLabels(models) {
+     return new Map(models.map(model => [model.key, label(model)]));
+   }
+@@ -20,7 +34,7 @@
+     const result = new Map();
+     const term = query.trim().toLowerCase();
+     for (const model of models) {
+-      if (term && ![model.key, model.model, route(model), model.provider].some(
++      if (term && ![model.key, model.model, modelName(model), route(model), model.provider].some(
+         value => String(value || '').toLowerCase().includes(term)
+       )) continue;
+       const id = String(model.provider_id || model.route_name || model.provider || '');
+@@ -98,7 +112,7 @@
+           item.type = 'button';
+           item.className = 'model-picker-item';
+           const name = document.createElement('span');
+-          name.textContent = shortName(model.model, model.key);
++          name.textContent = modelName(model);
+           item.append(name);
+           if (model.key === value) {
+             const check = document.createElement('span');
+diff --git a/aion-chat/static/settings.html b/aion-chat/static/settings.html
+index 8ba4481..87781be 100644
+--- a/aion-chat/static/settings.html
++++ b/aion-chat/static/settings.html
+@@ -479,10 +479,24 @@
+ body[data-theme="light"] .provider-other-name {
+   color: #24304f;
+ }
++body[data-theme="light"] .provider-credit-badge {
++  color: #000;
++}
+ .provider-model-row .form-input {
+   padding: 5px 8px;
+   font-size: 12px;
+ }
++.provider-credit-badge {
++  flex: 0 0 auto;
++  font-size: 11px;
++  font-weight: 600;
++  line-height: 1;
++  padding: 4px 6px;
++  border-radius: 6px;
++  color: #ffd58a;
++  background: rgba(255, 196, 92, 0.14);
++  white-space: nowrap;
++}
+ .provider-model-key-input {
+   flex: 1 1 140px;
+   min-width: 0;
+@@ -1560,7 +1574,7 @@ body[data-theme="light"] .transport-mode-btn.is-active {
+   </div>
+ </div>
+ <script src="/static/actor-names.js"></script>
+-<script src="/static/model-picker.js?v=yyh-1214-backup"></script>
++<script src="/static/model-picker.js?v=yyh-1216-credits2"></script>
+ <script src="/static/theme.js?v=theme-20260606"></script>
+ <script src="/static/common.js"></script>
+ <script src="/static/tts-loudness-settings.js"></script>
+@@ -1943,6 +1957,7 @@ function renderProviderEditPanel(provider, index) {
+       builtinRows.push('' +
+         '<div class="provider-model-row">' +
+           '<input class="form-input mono-input provider-model-id-input" type="text" value="' + escAttr(model.model) + '" placeholder="模型 ID" oninput="updateBuiltinModel(\'' + escAttr(provider.id) + '\', ' + modelIndex + ', \'model\', this.value)">' +
++          (provider.protocol === "codebuddy_cli" && model.credits ? '<span class="provider-credit-badge" title="CodeBuddy 积分花费系数">' + escHtml(model.credits) + '</span>' : '') +
+           '<button class="ghost-btn danger-btn model-delete" type="button" title="从这条线路移除这个模型" onclick="removeBuiltinModel(\'' + escAttr(provider.id) + '\', ' + modelIndex + ')">✕</button>' +
+           renderModelCapabilities("builtin", provider.id, model, modelIndex, provider.protocol) +
+         '</div>');
+@@ -2095,6 +2110,8 @@ function cloneModelEntry(model) {
+     vision: model.vision !== false,
+     audio: model.audio === true,
+     video: model.video === true,
++    credits: (model.credits || "").trim(),
++    thought_levels: Array.isArray(model.thought_levels) ? model.thought_levels.slice() : [],
+     use_default_reasoning_effort: model.use_default_reasoning_effort !== false,
+     reasoning_effort: ["low", "high", "max"].indexOf(model.reasoning_effort) >= 0 ? model.reasoning_effort : "high"
+   };
+@@ -2152,6 +2169,8 @@ function collectBuiltinModels() {
+         vision: model.vision !== false,
+         audio: model.audio === true,
+         video: model.video === true,
++        credits: (model.credits || "").trim(),
++        thought_levels: Array.isArray(model.thought_levels) ? model.thought_levels.slice() : [],
+         use_default_reasoning_effort: model.use_default_reasoning_effort !== false,
+         reasoning_effort: ["low", "high", "max"].indexOf(model.reasoning_effort) >= 0 ? model.reasoning_effort : "high"
+       };
+@@ -2193,14 +2212,14 @@ async function fetchProviderModels(scope, target) {
+       showToast("拉取失败：" + result.error);
+       return;
+     }
+-    if (isBuiltin && target === "builtin_codex") {
++    if (isBuiltin && (target === "builtin_codex" || target === "builtin_codebuddy")) {
+       if (!await refreshProviderRegistry()) {
+         showToast("暂时无法刷新模型列表，请重试");
+         return;
+       }
+       renderProviderList();
+       refreshProviderPickSelects();
+-      showToast(result.cached ? "Codex 暂时无法拉取，已显示本机目录" : "Codex 模型已刷新");
++      showToast(target === "builtin_codebuddy" ? "CodeBuddy 模型已刷新" : (result.cached ? "Codex 暂时无法拉取，已显示本机目录" : "Codex 模型已刷新"));
+       return;
+     }
+     openModelPicker(scope, target, result.models || []);
+@@ -2695,11 +2714,13 @@ function renderSentinelRouteOptions(providers, selected, backup) {
+   sentinelRows = [manual];
+   for (const provider of providers) {
+     if (provider.enabled === false) continue;
+-    if (!["openai_completions", "gemini_native", "codex_cli", "vertex_adc"].includes(provider.protocol)) continue;
++    if (!["openai_completions", "gemini_native", "codex_cli", "codebuddy_cli", "vertex_adc"].includes(provider.protocol)) continue;
+     if (provider.protocol === "vertex_adc" && provider.id !== "builtin_vertex") continue;
+     for (const model of provider.models || []) {
+       if ((model.type && model.type !== "chat") || model.vision === false || !model.key?.trim() || !model.model?.trim()) continue;
+-      sentinelRows.push({key: "custom:" + model.key.trim(), model: model.model.trim(),
++      const modelName = model.key.trim();
++      sentinelRows.push({key: "custom:" + modelName, model: model.model.trim(),
++        display_name: modelName, credits: model.credits || "",
+         route_name: provider.name, provider_id: provider.id, protocol: provider.protocol});
+     }
+   }
+@@ -2737,6 +2758,7 @@ function updateSentinelRouteUi() {
+   const hints = {
+     manual: "可单独填写 OpenRouter 等兼容线路的地址、Key 和视觉模型 ID。地址和 Key 均为空时使用原 Gemini 线路。",
+     codex_cli: "使用本机 Codex 登录态，巡逻时关闭推理。",
++    codebuddy_cli: "使用本机 CodeBuddy 登录态，默认低思考档位（该模型无低档时用其最低可用档位）。",
+     vertex_adc: "使用本机 Google Cloud 登录凭据，按所选 Vertex 项目计费。",
+     unavailable: "已选线路不可用，请重新选择。"
+   };
+diff --git a/aion-chat/test_antigravity_cli.py b/aion-chat/test_antigravity_cli.py
+index 0998020..c66ad1d 100644
+--- a/aion-chat/test_antigravity_cli.py
++++ b/aion-chat/test_antigravity_cli.py
+@@ -535,7 +535,9 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
+             config, 'ANTIGRAVITY_MODELS_PATH', Path(directory) / 'models.json'
+         ), patch.object(settings.antigravity_cli, 'discover_models', discover), patch.object(
+             settings.antigravity_cli, 'catalog_due', side_effect=[True, False]
+-        ), patch.object(settings, '_agy_catalog_refresh', None):
++        ), patch.object(settings.codebuddy_cli, 'catalog_due', return_value=False), patch.object(
++            settings, '_agy_catalog_refresh', None
++        ):
+             rows = await asyncio.wait_for(settings.list_models(), .5)
+             self.assertIn('AGY · Saved', [row['key'] for row in rows])
+             release.set()
+@@ -590,7 +592,9 @@ class AntigravityStreamTests(unittest.IsolatedAsyncioTestCase):
+                 {'model': 'gemini-3.8-flash-high', 'name': 'Gemini 3.8 Flash (High)'},
+                 {'model': 'claude-opus-5-5-medium', 'name': 'Claude Opus 5.5 (Medium)'},
+                 {'model': 'gemini-3.1-pro-high', 'name': 'Gemini 3.1 Pro (High)'}
+-            ])), patch.object(settings, '_agy_catalog_refresh', None), patch.object(
++            ]            )), patch.object(settings, '_agy_catalog_refresh', None), patch.object(
++                settings.codebuddy_cli, 'catalog_due', return_value=False
++            ), patch.object(
+                 agy, 'catalog_due', side_effect=[True, False]
+             ):
+                 await settings.list_models()
+diff --git a/aion-chat/test_characters_ui.js b/aion-chat/test_characters_ui.js
+index 1423ed7..40f993d 100644
+--- a/aion-chat/test_characters_ui.js
++++ b/aion-chat/test_characters_ui.js
+@@ -13,6 +13,7 @@ const ctx = vm.createContext({
+   charactersModels: [{ key: 'new', provider: 'codex_cli', model: 'raw' }],
+ });
+ vm.runInContext(extract(chars, 'characterPayload'), ctx);
++vm.runInContext(extract(chars, 'characterModelSupportsEffort'), ctx);
+ const payload = JSON.parse(JSON.stringify(vm.runInContext('characterPayload("connor")', ctx)));
+ assert.deepEqual(payload, { connor_model: 'new', connor_effort: 'high', connor_effort_model: 'new' });
+ assert.ok(!Object.keys(payload).some(key => key.startsWith('aion')));
+@@ -26,6 +27,15 @@ ctx.characterDrafts.connor.initialModel = 'old';
+ ctx.characterDrafts.connor.model = 'old'; ctx.characterDrafts.connor.effort = 'default';
+ assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('characterPayload("connor")', ctx))), {});
+ 
++const cbCtx = vm.createContext({
++  characterDrafts: { aion: { model: 'cb', initialModel: 'cb', effort: 'max', initialEffort: 'default' } },
++  charactersModels: [{ key: 'cb', provider: 'codebuddy_cli', model: 'deepseek-v4.1-flash', reasoning_efforts: ['low', 'high', 'max'] }],
++});
++vm.runInContext(extract(chars, 'characterPayload'), cbCtx);
++vm.runInContext(extract(chars, 'characterModelSupportsEffort'), cbCtx);
++assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext('characterPayload("aion")', cbCtx))), {
++  aion_effort: 'max', aion_effort_model: 'cb'
++});
+ const charactersPage = read('characters.html');
+ const worldbookLink = charactersPage.match(/<a\b([^>]*)>高级世界书/)[1];
+ const linkId = worldbookLink.match(/\bid="([^"]+)"/)[1];
+diff --git a/aion-chat/test_deprecated_cli_models.py b/aion-chat/test_deprecated_cli_models.py
+index 7fdd657..1151164 100644
+--- a/aion-chat/test_deprecated_cli_models.py
++++ b/aion-chat/test_deprecated_cli_models.py
+@@ -36,7 +36,9 @@ class DeprecatedCliModelTests(unittest.IsolatedAsyncioTestCase):
+             },
+             clear=False,
+         ):
+-            with patch("antigravity_cli.catalog_due", return_value=False):
++            with patch("antigravity_cli.catalog_due", return_value=False), patch.object(
++                settings.codebuddy_cli, "catalog_due", return_value=False
++            ):
+                 rows = await settings.list_models()
+ 
+         providers = {row["provider"] for row in rows}
+diff --git a/aion-chat/test_model_picker.js b/aion-chat/test_model_picker.js
+index 468e2ba..2cbc06b 100644
+--- a/aion-chat/test_model_picker.js
++++ b/aion-chat/test_model_picker.js
+@@ -121,6 +121,31 @@ test('备援选择器默认折叠全部线路，选择后可恢复不备援', ()
+   assert.equal(button.textContent, '不备援');
+ });
+ 
++test('CodeBuddy 模型一项一模型并显示模型简称', () => {
++  const { picker } = setup();
++  const cbModels = [
++    { key: 'CodeBuddy · MiniMax-M4', model: 'minimax-m4', provider: 'codebuddy_cli', provider_id: 'builtin_codebuddy', credits: '0.35x' },
++    { key: 'CodeBuddy · Hy4 Flash Free', model: 'hy4flash-free', provider: 'codebuddy_cli', provider_id: 'builtin_codebuddy', credits: '0.00x' },
++  ];
++  assert.equal(picker.shortName(cbModels[0].key), 'MiniMax-M4');
++  assert.equal(picker.label(cbModels[0]), 'MiniMax-M4 · 0.35x · CodeBuddy · 本机订阅');
++  const dialog = picker.open({ models: cbModels, value: cbModels[0].key, onSelect() {} });
++  const items = descendants(dialog).filter(item => item.className === 'model-picker-item');
++  assert.deepEqual(items.map(item => item.children[0].textContent), [
++    'MiniMax-M4 · 0.35x', 'Hy4 Flash Free · 0.00x',
++  ]);
++});
++
++test('哨兵线路的 CodeBuddy 模型同时显示名称与系数', () => {
++  const { picker } = setup();
++  const row = {
++    key: 'custom:CodeBuddy · MiniMax-M4', model: 'minimax-m4',
++    display_name: 'CodeBuddy · MiniMax-M4', credits: '0.35x',
++    protocol: 'codebuddy_cli', route_name: 'CodeBuddy · 本机订阅', provider_id: 'builtin_codebuddy',
++  };
++  assert.equal(picker.label(row), 'MiniMax-M4 · 0.35x · CodeBuddy · 本机订阅');
++});
++
+ test('清空搜索后恢复用户手动展开和收起的线路', () => {
+   const { picker } = setup();
+   const dialog = picker.open({ models, value: models[0].key, onSelect() {} });
+diff --git a/aion-chat/test_model_transport_mode.py b/aion-chat/test_model_transport_mode.py
+index 7e2cdbf..dbea49f 100644
+--- a/aion-chat/test_model_transport_mode.py
++++ b/aion-chat/test_model_transport_mode.py
+@@ -128,7 +128,9 @@ class ModelTransportSettingsApiTest(unittest.IsolatedAsyncioTestCase):
+                 ("Codex-5.6-Sol", {"provider": "codex_cli"}),
+                 ("relay", {"provider": "custom_openai"}),
+             ]),
+-        ), patch.dict(config.MODELS, {"relay": {"provider": "custom_openai"}}        ), patch.object(settings_routes.antigravity_cli, "catalog_due", return_value=False):
++        ), patch.dict(config.MODELS, {"relay": {"provider": "custom_openai"}}        ), patch.object(settings_routes.antigravity_cli, "catalog_due", return_value=False), patch.object(
++            settings_routes.codebuddy_cli, "catalog_due", return_value=False
++        ):
+             rows = await settings_routes.list_models()
+ 
+         self.assertEqual(
+diff --git a/aion-chat/test_sentinel_settings_ui.js b/aion-chat/test_sentinel_settings_ui.js
+index 74465ba..97ce364 100644
+--- a/aion-chat/test_sentinel_settings_ui.js
++++ b/aion-chat/test_sentinel_settings_ui.js
+@@ -5,6 +5,10 @@ const vm = require('node:vm');
+ 
+ const source = fs.readFileSync(path.join(__dirname, 'static', 'settings.html'), 'utf8');
+ assert.match(source, /<option value="original">/);
++assert.match(source, /"openai_completions", "gemini_native", "codex_cli", "codebuddy_cli", "vertex_adc"/);
++assert.match(source, /codebuddy_cli: "使用本机 CodeBuddy 登录态，默认低思考档位/);
++assert.match(source, /display_name: modelName, credits: model\.credits \|\| ""/);
++assert.match(source, /body\[data-theme="light"\] \.provider-credit-badge \{\s*color: #000;/);
+ assert.match(source, /sentinel_backup_route:\s*\$\("sentinelBackupInput"\)\.value/);
+ assert.match(source, /sentinel_route:\s*\$\("sentinelRouteInput"\)\.value/);
+ 
+diff --git a/aion-chat/test_yyh_trial_model_chat.py b/aion-chat/test_yyh_trial_model_chat.py
+index 98ce4de..d41344b 100644
+--- a/aion-chat/test_yyh_trial_model_chat.py
++++ b/aion-chat/test_yyh_trial_model_chat.py
+@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
+ import httpx
+ 
+ import antigravity_cli
++import codebuddy_cli
+ import autonomy
+ import camera
+ import chatroom
+@@ -32,6 +33,7 @@ class TrialModelChatTests(unittest.IsolatedAsyncioTestCase):
+         stack.enter_context(patch.object(config, "SETTINGS_PATH", root / "settings.json"))
+         stack.enter_context(patch.dict(config.SETTINGS, {}, clear=True))
+         stack.enter_context(patch.object(antigravity_cli, "catalog_due", return_value=False))
++        stack.enter_context(patch.object(codebuddy_cli, "catalog_due", return_value=False))
+         stack.enter_context(patch.object(codex_reasoning, "get_codex_reasoning_capabilities", return_value={}))
+         stack.enter_context(patch.object(context_builder, "build_health_summary", new=AsyncMock(return_value="")))
+         self.client = await self.enterAsyncContext(
