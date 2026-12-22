@@ -117,13 +117,37 @@ def _extract_usage(update):
     }
 
 
+def _tool_call_detail(update):
+    if not isinstance(update, dict):
+        return ''
+    tool = update.get('toolCall') if isinstance(update.get('toolCall'), dict) else update
+    name = str(tool.get('title') or tool.get('toolName') or tool.get('name') or '').strip()
+    raw = tool.get('rawInput')
+    if raw is None:
+        raw = tool.get('input', tool.get('arguments'))
+    if raw is not None:
+        try:
+            raw = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw = str(raw)
+        raw = str(raw)[:300]
+    parts = [part for part in (name, raw) if part]
+    return '：' + ' '.join(parts) if parts else ''
+
+
 class _Session:
-    def __init__(self, process, *, next_id=0, initialized=False, supports_images=False):
+    def __init__(self, process, *, next_id=0, initialized=False, supports_images=False,
+                 allow_view_image=False, strict_companion=False):
         self.process = process
         self.id = None
         self.next_id = next_id
         self.initialized = initialized
         self.supports_images = supports_images
+        self.allow_view_image = allow_view_image
+        self.strict_companion = strict_companion
+        self.tool_names = {}
+        self.validated_images = {}
+        self.pending_image_inputs = {}
         self.active_prompt_id = None
         self.prompt_done = False
         self.cancelled = False
@@ -150,17 +174,18 @@ class _Session:
         if method and 'id' in message:
             if method == 'session/request_permission':
                 await self.write({'id': message['id'], 'result': {'outcome': {'outcome': 'cancelled'}}})
-                raise cb.CodeBuddyError('CodeBuddy 陪伴模式请求原生工具权限，已停止')
+                raise cb.CodeBuddyError('CodeBuddy 陪伴模式请求原生工具权限，已停止' + _tool_call_detail(message.get('params') or {}))
             await self.write({'id': message['id'], 'error': {'code': -32601, 'message': 'Unsupported method'}})
             return {}
         if method == 'session/update':
             params = message['params']
             update = params['update']
             kind = update.get('sessionUpdate')
-            if self.id is None or params.get('sessionId') != self.id:
+            other_session = self.id is not None and params.get('sessionId') != self.id
+            if kind in ('tool_call', 'tool_call_update') and (self.strict_companion or not other_session):
+                self.check_tool_update(update)
+            if self.id is None or other_session:
                 return {}
-            if kind in ('tool_call', 'tool_call_update'):
-                raise cb.CodeBuddyError('CodeBuddy 陪伴模式出现原生工具调用，已停止')
             if kind == 'usage_update':
                 usage = _extract_usage(update)
                 if usage:
@@ -171,6 +196,58 @@ class _Session:
         if 'error' in message:
             raise cb.CodeBuddyError(str(message['error'].get('message') or 'CodeBuddy ACP 请求失败'))
         return message
+
+    def check_tool_update(self, update):
+        if self.strict_companion:
+            raise cb.CodeBuddyError('CodeBuddy 陪伴模式出现原生工具调用，已停止' + _tool_call_detail(update))
+
+        call_id = update.get('toolCallId')
+        meta = update.get('_meta')
+        meta = meta if isinstance(meta, dict) else {}
+        name = meta.get('codebuddy.ai/toolName') or update.get('toolName') or update.get('name')
+        status = update.get('status')
+        raw_input = update.get('rawInput')
+        has_image_path = isinstance(raw_input, dict) and 'image_path' in raw_input
+        # Updates with no status and no completion marker can contain partial paths.
+        is_checkable = status is not None or meta.get('codebuddy.ai/toolArgumentsComplete') is True
+        if isinstance(call_id, str) and call_id:
+            name = name or self.tool_names.get(call_id) or update.get('title')
+            if isinstance(name, str) and name:
+                self.tool_names[call_id] = name
+            if has_image_path:
+                if self.validated_images.get(call_id) != raw_input['image_path']:
+                    self.validated_images.pop(call_id, None)
+                if not name:
+                    self.pending_image_inputs[call_id] = (raw_input, is_checkable)
+        else:
+            name = None
+
+        if name == 'ViewImage' and self.allow_view_image:
+            cached = self.pending_image_inputs.pop(call_id, None)
+            if cached is not None:
+                cached_input, cached_checkable = cached
+                if cached_checkable or is_checkable:
+                    self._validate_image_path(call_id, cached_input['image_path'])
+                elif not has_image_path:
+                    self.pending_image_inputs[call_id] = cached
+            if has_image_path:
+                image_path = raw_input['image_path']
+                if is_checkable:
+                    self._validate_image_path(call_id, image_path)
+                elif cached is not None and self.validated_images.get(call_id) != image_path:
+                    # The cached path predates the path carried by this update.
+                    self.validated_images.pop(call_id, None)
+            if status == 'completed' and call_id in self.validated_images and call_id not in self.pending_image_inputs:
+                return
+
+        if status not in (None, 'in_progress', 'pending', 'failed'):
+            detail = f'（{name}）' if name else ''
+            raise cb.CodeBuddyError('CodeBuddy 陪伴模式出现未经允许的原生工具调用结果，已停止' + detail)
+
+    def _validate_image_path(self, call_id, image_path):
+        if not cb.is_relayed_image_path(image_path):
+            raise cb.CodeBuddyError('CodeBuddy ViewImage 附件路径超出中继目录或无效，已停止')
+        self.validated_images[call_id] = image_path
 
     async def request(self, method, params):
         req_id = await self.send_request(method, params)
@@ -222,7 +299,7 @@ class _Session:
         if thought_level and selected.get('thought_level') != thought_level:
             raise cb.CodeBuddyError('CodeBuddy ACP 未确认所选思考档位')
         if 'mode' in selected and selected.get('mode') != 'dontAsk':
-            raise cb.CodeBuddyError('CodeBuddy ACP 未启用无工具陪伴模式')
+            raise cb.CodeBuddyError('CodeBuddy ACP 未启用 dontAsk 权限模式')
 
     async def reply(self, prompt, image_paths, inline_images=()):
         blocks = [{'type': 'text', 'text': prompt}]
@@ -242,6 +319,9 @@ class _Session:
             if data:
                 blocks.append({'type': 'image', 'mimeType': mime, 'data': data})
         self.last_usage = None
+        self.tool_names.clear()
+        self.validated_images.clear()
+        self.pending_image_inputs.clear()
         self.active_prompt_id = await self.send_request('session/prompt', {'sessionId': self.id, 'prompt': blocks})
         self.prompt_done = False
         has_text = False
@@ -380,8 +460,13 @@ async def _close_worker():
         await worker.close()
 
 
-async def _acquire_worker(binary, workspace, profile_hash=''):
+async def _acquire_worker(binary, workspace, *, allow_view_image=False, strip_prompt=False):
     global _worker, _worker_loop
+    allow_view_image = allow_view_image and not strip_prompt
+    command = cb.build_acp_command(
+        binary, allow_view_image=allow_view_image, workspace=workspace, strip_prompt=strip_prompt,
+    )
+    profile_hash = hashlib.sha256(json.dumps(command, ensure_ascii=False).encode('utf-8')).hexdigest()
     loop = asyncio.get_running_loop()
     if _worker is not None:
         if (
@@ -394,14 +479,14 @@ async def _acquire_worker(binary, workspace, profile_hash=''):
         await _close_worker()
 
     process = await asyncio.create_subprocess_exec(
-        *cb.build_acp_command(binary), cwd=str(workspace),
+        *command, cwd=str(workspace),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, **cb._process_options(),
     )
     stderr_task = asyncio.create_task(cb._drain_stderr(process.stderr))
     worker = _Worker(binary, workspace, process, stderr_task, loop, profile_hash=profile_hash)
     try:
-        init_session = _Session(process)
+        init_session = _Session(process, allow_view_image=allow_view_image, strict_companion=strip_prompt)
         async with asyncio.timeout(45):
             await init_session.initialize()
         worker.next_id = init_session.next_id
@@ -438,7 +523,8 @@ async def shutdown():
     _last_completed_loop = None
 
 
-async def stream(prompt, model, image_paths=(), *, thought_level='', timeout=600, workspace=cb.CHAT_WORKSPACE, inline_images=()):
+async def stream(prompt, model, image_paths=(), *, thought_level='', timeout=600,
+                 workspace=cb.CHAT_WORKSPACE, inline_images=(), strip_prompt=False):
     binary = cb.find_binary()
     if not binary:
         raise cb.CodeBuddyError('未找到 codebuddy CLI，请先安装 CodeBuddy Code')
@@ -450,16 +536,18 @@ async def stream(prompt, model, image_paths=(), *, thought_level='', timeout=600
             if delay > 0:
                 await asyncio.sleep(delay)
         workspace = cb.prepare_workspace(workspace)
-        profile_hash = hashlib.sha256(cb.COMPANION_AGENTS.encode('utf-8')).hexdigest()
         from system_logs import record_cli_prompt
         await record_cli_prompt(prompt, developer=cb.COMPANION_PROMPT, images=image_paths)
-        worker, reused = await _acquire_worker(binary, workspace, profile_hash=profile_hash)
+        has_images = bool(image_paths or inline_images)
+        allow_view_image = has_images and not strip_prompt
+        worker, reused = await _acquire_worker(
+            binary, workspace, allow_view_image=allow_view_image, strip_prompt=strip_prompt,
+        )
         session = _Session(
             worker.process, next_id=worker.next_id, initialized=True,
-            supports_images=worker.supports_images,
+            supports_images=worker.supports_images, allow_view_image=allow_view_image, strict_companion=strip_prompt,
         )
         keep_worker = False
-        has_images = bool(image_paths or inline_images)
         try:
             async with asyncio.timeout(45):
                 try:
@@ -472,10 +560,12 @@ async def stream(prompt, model, image_paths=(), *, thought_level='', timeout=600
                     ):
                         raise
                     await _close_worker()
-                    worker, _ = await _acquire_worker(binary, workspace, profile_hash=profile_hash)
+                    worker, _ = await _acquire_worker(
+                        binary, workspace, allow_view_image=allow_view_image, strip_prompt=strip_prompt,
+                    )
                     session = _Session(
                         worker.process, next_id=worker.next_id, initialized=True,
-                        supports_images=worker.supports_images,
+                        supports_images=worker.supports_images, allow_view_image=allow_view_image, strict_companion=strip_prompt,
                     )
                     await session.configure(workspace, model, thought_level, has_images)
             async with asyncio.timeout(timeout):

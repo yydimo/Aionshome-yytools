@@ -1,0 +1,592 @@
+diff --git a/aion-chat/ai_providers.py b/aion-chat/ai_providers.py
+index 301849d..f86b5ee 100644
+--- a/aion-chat/ai_providers.py
++++ b/aion-chat/ai_providers.py
+@@ -18,6 +18,7 @@ import hashlib
+ import tempfile
+ 
+ from config import get_key, MODELS, UPLOADS_DIR, ALBUM_IMAGES_DIR, CODEX_UPLOADS_DIR, SCREENSHOTS_DIR, SETTINGS, get_sentinel_config, DATA_DIR, resolve_model_key, is_model_deprecated, antigravity_model_supports_audio
++from config import is_codebuddy_strip_prompt_enabled
+ import antigravity_cli
+ from system_logs import logged_ai_call, record_cli_prompt, record_sent_messages
+ import antigravity_acp
+@@ -2481,7 +2482,7 @@ async def call_antigravity_acp(messages, model, meta=None):
+ # ── CodeBuddy CLI（ACP）────────────────────────────
+ @logged_ai_call("codebuddy_cli")
+ async def call_codebuddy_acp(messages, model, meta=None, *, thought_level=""):
+-    """通过 CodeBuddy ACP 取回复；仅允许附件读取，禁用所有原生工具。"""
++    """通过所选陪伴模式调用 CodeBuddy ACP。"""
+     image_paths = _collect_cli_image_paths(messages)
+     image_numbers = {path: index for index, path in enumerate(image_paths, 1)}
+     prompt_messages = []
+@@ -2499,8 +2500,10 @@ async def call_codebuddy_acp(messages, model, meta=None, *, thought_level=""):
+     yield f"{CLI_STATUS_PREFIX}正在回复…"
+     try:
+         timeout = codebuddy_cli._timeout_seconds(_codebuddy_print_timeout(meta))
++        strip_prompt = is_codebuddy_strip_prompt_enabled()
+         async with aclosing(codebuddy_acp.stream(
+             prompt, model, image_paths, thought_level=thought_level or "", timeout=timeout,
++            strip_prompt=strip_prompt,
+         )) as events:
+             async for kind, data in events:
+                 if kind == 'text':
+diff --git a/aion-chat/config.py b/aion-chat/config.py
+index 66712b9..45b12c6 100644
+--- a/aion-chat/config.py
++++ b/aion-chat/config.py
+@@ -110,6 +110,11 @@ def save_settings(data: dict):
+ 
+ SETTINGS = load_settings()
+ 
++
++def is_codebuddy_strip_prompt_enabled() -> bool:
++    return bool(SETTINGS.get("codebuddy_strip_prompt", False))
++
++
+ # 哨兵走 Codex 登录态时可选的两个型号：Luna 轻、Terra 稳。
+ # 都只用于后台轻任务（识图、巡逻、记忆打标），不占聊天槽。
+ SENTINEL_CODEX_MODELS = {
+diff --git a/aion-chat/routes/settings.py b/aion-chat/routes/settings.py
+index 970cc30..ec2ecb6 100644
+--- a/aion-chat/routes/settings.py
++++ b/aion-chat/routes/settings.py
+@@ -30,7 +30,7 @@ import elevenlabs_tts
+ import antigravity_cli
+ from config import ANTIGRAVITY_MODELS, replace_antigravity_models
+ import codebuddy_cli
+-from config import CODEBUDDY_MODELS, replace_codebuddy_models
++from config import CODEBUDDY_MODELS, _codebuddy_model_entries, replace_codebuddy_models
+ from asr import ASR_FIELDS, normalize_asr_settings
+ from image_gen import (
+     get_image_gen_presets,
+@@ -573,19 +573,27 @@ async def fetch_provider_models(body: ProviderModelsRequest):
+ 
+     if protocol == "codebuddy_cli":
+         try:
+-            catalog = await asyncio.wait_for(codebuddy_cli.discover_models(force=True), timeout=30)
++            catalog = await asyncio.wait_for(codebuddy_cli.probe_catalog(), timeout=30)
+         except Exception as exc:
+             return {"models": [], "error": "CodeBuddy 探测失败（" + type(exc).__name__ + "）：" + str(exc)[:160]}
+-        replace_codebuddy_models(catalog, persist=True)
++        entries = _codebuddy_model_entries(catalog)
++        labels = {
++            str(item["model"]).strip(): str(item.get("name") or "").strip()
++            for item in catalog
++            if isinstance(item, dict) and item.get("model")
++        }
+         cb_rows = [
+             {
+-                "id": item["model"],
+-                "label": str(item.get("name") or ""),
++                "id": cfg["model"],
++                "key": key,
++                "label": labels.get(cfg["model"]) or key,
+                 "type": "chat",
+                 "owned_by": "codebuddy",
++                "vision": bool(cfg.get("vision", False)),
++                "credits": cfg.get("credits", ""),
++                "thought_levels": list(cfg.get("thought_levels") or []),
+             }
+-            for item in catalog
+-            if isinstance(item, dict) and item.get("model")
++            for key, cfg in entries.items()
+         ]
+         if not cb_rows:
+             return {"models": [], "error": "本机 CodeBuddy 没有返回可用模型，先在终端确认已登录"}
+@@ -724,6 +732,7 @@ async def list_models():
+             "model": v.get("model", ""),
+             "credits": str(v.get("credits") or ""),
+             "reasoning_efforts": supported_cli_efforts(k, capabilities),
++            **({"vision": v.get("vision") is True} if v["provider"] == "codebuddy_cli" else {}),
+         }
+         for k, v in visible
+     ]
+@@ -772,6 +781,7 @@ class SettingsUpdate(BaseModel):
+     luckin_default_shop_keyword: Optional[str] = None
+     custom_model_routes: Optional[list[Dict[str, Any]]] = None
+     model_transport_modes: Optional[Dict[str, str]] = None
++    codebuddy_strip_prompt: Optional[bool] = None
+     sentinel_gemini_model: Optional[str] = None
+     background_model: Optional[str] = None
+     embedding_provider_id: Optional[str] = None
+@@ -991,6 +1001,7 @@ async def get_settings():
+         "luckin_default_shop_keyword": SETTINGS.get("luckin_default_shop_keyword", ""),
+         "custom_model_routes": normalize_custom_model_routes(SETTINGS.get("custom_model_routes")),
+         "model_transport_modes": normalize_model_transport_modes(SETTINGS.get("model_transport_modes")),
++        "codebuddy_strip_prompt": bool(SETTINGS.get("codebuddy_strip_prompt", False)),
+         "gemini_key_masked": mask(SETTINGS.get("gemini_key", "")),
+         "siliconflow_key_masked": mask(SETTINGS.get("siliconflow_key", "")),
+         "minimax_tts_key_masked": mask(SETTINGS.get("minimax_tts_key", "")),
+@@ -1187,6 +1198,8 @@ async def update_settings(body: SettingsUpdate):
+         SETTINGS["provider_enabled"] = normalize_provider_enabled_map(body.provider_enabled)
+     if body.model_transport_modes is not None:
+         SETTINGS["model_transport_modes"] = normalize_model_transport_modes(body.model_transport_modes)
++    if body.codebuddy_strip_prompt is not None:
++        SETTINGS["codebuddy_strip_prompt"] = bool(body.codebuddy_strip_prompt)
+     if body.netease_music_u is not None:
+         old_mu = SETTINGS.get("netease_music_u", "")
+         SETTINGS["netease_music_u"] = body.netease_music_u
+diff --git a/aion-chat/static/settings.html b/aion-chat/static/settings.html
+index 87781be..04f4b19 100644
+--- a/aion-chat/static/settings.html
++++ b/aion-chat/static/settings.html
+@@ -480,7 +480,8 @@ body[data-theme="light"] .provider-other-name {
+   color: #24304f;
+ }
+ body[data-theme="light"] .provider-credit-badge {
+-  color: #000;
++  color: #6b3e00;
++  background: rgba(217, 138, 16, 0.18);
+ }
+ .provider-model-row .form-input {
+   padding: 5px 8px;
+@@ -493,8 +494,8 @@ body[data-theme="light"] .provider-credit-badge {
+   line-height: 1;
+   padding: 4px 6px;
+   border-radius: 6px;
+-  color: #ffd58a;
+-  background: rgba(255, 196, 92, 0.14);
++  color: #ffe0a3;
++  background: rgba(255, 196, 92, 0.18);
+   white-space: nowrap;
+ }
+ .provider-model-key-input {
+@@ -1037,6 +1038,33 @@ body[data-theme="light"] .transport-mode-btn.is-active {
+   color: #087979;
+   background: rgba(25,184,184,.13);
+ }
++/* 模型选择弹窗在白天模式下的配色 */
++body[data-theme="light"] .model-picker {
++  background: rgba(18, 28, 52, 0.36);
++}
++body[data-theme="light"] .model-picker-panel {
++  background: #f6f8fd;
++  border-color: rgba(70, 92, 140, 0.18);
++  color: #24304f;
++  box-shadow: 0 18px 44px rgba(31, 42, 68, 0.18);
++}
++body[data-theme="light"] .model-picker-sub,
++body[data-theme="light"] .model-picker-owner,
++body[data-theme="light"] .model-picker-foot {
++  color: rgba(31, 42, 68, 0.62);
++}
++body[data-theme="light"] .catalog-picker-item {
++  background: rgba(255, 255, 255, 0.85);
++  border-color: rgba(70, 92, 140, 0.14);
++  color: #24304f;
++}
++body[data-theme="light"] .catalog-picker-item.is-checked {
++  border-color: rgba(25, 184, 184, 0.48);
++  background: rgba(25, 184, 184, 0.12);
++}
++body[data-theme="light"] .model-picker-error {
++  color: #c0483f;
++}
+ @media (max-width: 720px) {
+   .settings-grid,
+   .settings-grid.compact,
+@@ -1152,6 +1180,22 @@ body[data-theme="light"] .transport-mode-btn.is-active {
+           <p id="openaiCompatStatus" class="hint" role="status"></p>
+         </div>
+       </details>
++      <details class="settings-card">
++        <summary>
++          <div class="summary-title">
++            <strong>CodeBuddy ACP 提示词模式</strong>
++            <span id="codebuddyStripPromptSummary">标准官方模式（保留官方提示词与工具声明，推荐）</span>
++          </div>
++          <span class="summary-chevron" aria-hidden="true">›</span>
++        </summary>
++        <div class="card-body">
++          <label class="check-field">
++            <input type="checkbox" id="codebuddyStripPromptInput" onchange="updateCodeBuddyStripPromptSummary()" aria-describedby="codebuddyStripPromptHint">
++            开启精简去壳模式（剥离 CodeBuddy 官方默认提示词与内置工具）
++          </label>
++          <p class="hint" id="codebuddyStripPromptHint">默认关闭，保留 CodeBuddy 官方系统提示词与工具声明。权限规则拦截 92 个内置工具，仅在有图片的回合允许 ViewImage 读取中继图片，支持 GLM-5.3 等模型识图。开启后使用 <code>--tools ""</code> 和自定义 <code>--agent</code>，节省输入 token，GLM-5.3 等依赖中继的模型将无法看图。保存全部设置后，主聊天下一轮自动切换，无需重启。会客室始终使用标准官方模式，全部工具均禁止。</p>
++        </div>
++      </details>
+       <details class="settings-card transport-settings-card">
+         <summary>
+           <div class="summary-title">
+@@ -2212,14 +2256,14 @@ async function fetchProviderModels(scope, target) {
+       showToast("拉取失败：" + result.error);
+       return;
+     }
+-    if (isBuiltin && (target === "builtin_codex" || target === "builtin_codebuddy")) {
++    if (isBuiltin && target === "builtin_codex") {
+       if (!await refreshProviderRegistry()) {
+         showToast("暂时无法刷新模型列表，请重试");
+         return;
+       }
+       renderProviderList();
+       refreshProviderPickSelects();
+-      showToast(target === "builtin_codebuddy" ? "CodeBuddy 模型已刷新" : (result.cached ? "Codex 暂时无法拉取，已显示本机目录" : "Codex 模型已刷新"));
++      showToast(result.cached ? "Codex 暂时无法拉取，已显示本机目录" : "Codex 模型已刷新");
+       return;
+     }
+     openModelPicker(scope, target, result.models || []);
+@@ -2257,7 +2301,14 @@ function openModelPicker(scope, target, models) {
+     if (!id) return;
+     modelPickerState.picked[id] = true;
+     if (!listed.has(id)) {
+-      listed.set(id, { id: id, type: model.type });
++      listed.set(id, {
++        id: id,
++        key: model.key,
++        type: model.type,
++        vision: model.vision,
++        credits: model.credits,
++        thought_levels: model.thought_levels
++      });
+     }
+   });
+   modelPickerState.models = Array.from(listed.values());
+@@ -2318,6 +2369,7 @@ function renderModelPickerList() {
+         '<input type="checkbox" value="' + escAttr(id) + '" ' + (checked ? "checked" : "") + ' onchange="togglePickModel(this.value, this.checked)">' +
+         '<span class="model-picker-id">' + escHtml(id) + '</span>' +
+         modelTypeBadge(model.type) +
++        (model.credits ? '<span class="provider-credit-badge" title="CodeBuddy 积分花费系数">' + escHtml(model.credits) + '</span>' : '') +
+       '</label>';
+   }).join("");
+ }
+@@ -2347,6 +2399,7 @@ function confirmModelPicker() {
+     return;
+   }
+   var targetList = isBuiltin ? builtinModelList(target) : route.models || [];
++  var isCodeBuddy = isBuiltin && target === "builtin_codebuddy";
+   var existingIds = new Set(targetList.map(function(model) { return (model.model || "").trim(); }));
+   var added = modelPickerState.models.filter(function(model) {
+     return modelPickerState.picked[model.id] === true && !existingIds.has(model.id);
+@@ -2357,18 +2410,41 @@ function confirmModelPicker() {
+     return model.id;
+   }));
+   closeModelPicker();
+-  if (!added.length && !removed.size) return;
++  // CodeBuddy 应用选择时也保存零项，并更新仍被选中的模型资料。
++  if (!added.length && !removed.size && !isCodeBuddy) return;
+   targetList = (isBuiltin ? ensureBuiltinModels(target) : targetList).filter(function(model) {
+     return !removed.has((model.model || "").trim());
+   });
++  if (isCodeBuddy) {
++    var listed = new Map(modelPickerState.models.map(function(model) { return [model.id, model]; }));
++    targetList.forEach(function(entry) {
++      var model = listed.get((entry.model || "").trim());
++      if (!model) return;
++      if (typeof model.vision === "boolean") entry.vision = model.vision;
++      if (typeof model.credits === "string") entry.credits = model.credits;
++      if (Array.isArray(model.thought_levels)) entry.thought_levels = model.thought_levels.slice();
++    });
++  }
++  var usedKeys = new Set(targetList.map(function(model) { return (model.key || "").trim(); }));
+   added.forEach(function(model) {
++    var fallbackKey = (isBuiltin ? target : route.id) + "::" + model.id;
++    var key = (model.key || "").trim() || fallbackKey;
++    if (usedKeys.has(key)) {
++      key = fallbackKey;
++      for (var suffix = 2; usedKeys.has(key); suffix++) {
++        key = fallbackKey + " #" + suffix;
++      }
++    }
++    usedKeys.add(key);
+     var entry = {
+-      key: (isBuiltin ? target : route.id) + "::" + model.id,
++      key: key,
+       model: model.id,
+       type: normalizeModelTypeValue(model.type),
+-      vision: true,
++      vision: typeof model.vision === "boolean" ? model.vision : true,
+       audio: false,
+       video: false,
++      credits: model.credits || "",
++      thought_levels: Array.isArray(model.thought_levels) ? model.thought_levels.slice() : undefined,
+       use_default_reasoning_effort: true,
+       reasoning_effort: "high"
+     };
+@@ -2818,6 +2894,14 @@ async function loadSettingsModelCatalog() {
+   });
+ })();
+ 
++function updateCodeBuddyStripPromptSummary() {
++  const input = $("codebuddyStripPromptInput");
++  const summary = $("codebuddyStripPromptSummary");
++  summary.textContent = input.checked
++    ? "精简去壳模式（剥离官方提示词与内置工具）"
++    : "标准官方模式（保留官方提示词与工具声明，推荐）";
++}
++
+ (async function init() {
+   var loaded = await Promise.all([
+     api("GET", "/api/settings"),
+@@ -2827,6 +2911,8 @@ async function loadSettingsModelCatalog() {
+   var s = loaded[0];
+   providerRegistry = (loaded[1] && Array.isArray(loaded[1].providers)) ? loaded[1].providers : [];
+   savedModelTransportModes = Object.assign({}, s.model_transport_modes || {});
++  $("codebuddyStripPromptInput").checked = !!s.codebuddy_strip_prompt;
++  updateCodeBuddyStripPromptSummary();
+   builtinProviderKeys = { builtin_gemini: s.gemini_key || "", builtin_siliconflow: s.siliconflow_key || "" };
+   $("sentinelBaseUrlInput").value = s.sentinel_base_url || "";
+   $("sentinelApiKeyInput").value = s.sentinel_api_key || "";
+@@ -2955,6 +3041,7 @@ async function saveSettings() {
+     custom_model_routes: customRoutes,
+     builtin_models: collectBuiltinModels(),
+     provider_enabled: collectProviderEnabled(),
++    codebuddy_strip_prompt: $("codebuddyStripPromptInput").checked,
+     model_transport_modes: collectModelTransportModes()
+   });
+   customModelRoutes = normalizeRoutesForUi(customRoutes, collapsedState);
+diff --git a/aion-chat/test_model_picker.js b/aion-chat/test_model_picker.js
+index 2cbc06b..73f251a 100644
+--- a/aion-chat/test_model_picker.js
++++ b/aion-chat/test_model_picker.js
+@@ -161,3 +161,148 @@ test('清空搜索后恢复用户手动展开和收起的线路', () => {
+   search.dispatchEvent({ type: 'input' });
+   assert.deepEqual(sections().map(section => section.open), [false, true]);
+ });
++
++const settingsHtml = fs.readFileSync(__dirname + '/static/settings.html', 'utf8');
++const settingsPickerSource = settingsHtml.slice(
++  settingsHtml.indexOf('function cloneModelEntry('),
++  settingsHtml.indexOf('async function probeProvider('),
++);
++const codebuddyId = 'builtin_codebuddy';
++const codebuddyRows = [
++  { id: 'glm-5.3', key: 'CodeBuddy · GLM-5.3', label: 'GLM-5.3', type: 'chat',
++    credits: '0.29x', thought_levels: ['low', 'high'], vision: true },
++  { id: 'hy4flash', key: 'CodeBuddy · Hy4 Flash', label: 'Hy4 flash', type: 'chat',
++    credits: '', thought_levels: ['high'], vision: false },
++];
++
++function setupSettingsPicker(existing = [], result = { models: codebuddyRows }) {
++  const nodes = {
++    modelPicker: { classList: new Set() },
++    modelPickerList: {}, modelPickerTitle: {}, modelPickerSearch: {}, modelPickerCount: {},
++  };
++  nodes.modelPicker.classList.remove = nodes.modelPicker.classList.delete;
++  const requests = [];
++  const toasts = [];
++  let registryRefreshes = 0;
++  const context = {
++    builtinModels: {}, builtinTouched: {}, builtinProviderKeys: {}, customModelRoutes: [],
++    modelPickerState: {},
++    providerRegistry: [{ id: codebuddyId, name: 'CodeBuddy', models: existing }],
++    api: async (...args) => { requests.push(args); return result; },
++    showToast: message => toasts.push(message),
++    refreshProviderRegistry: async () => { registryRefreshes++; return true; },
++    renderProviderList() {}, refreshProviderPickSelects() {},
++    escHtml: value => value.replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
++    escAttr: value => value,
++    modelTypeBadge: type => '<span>' + type + '</span>',
++    normalizeModelTypeValue: type => type || 'chat',
++    $: id => nodes[id],
++  };
++  vm.runInNewContext(settingsPickerSource, context);
++  return { context, nodes, requests, toasts, registryRefreshes: () => registryRefreshes };
++}
++
++test('设置获取 CodeBuddy 模型时打开选择器，Codex 继续直接刷新', async () => {
++  const codebuddy = setupSettingsPicker();
++  await codebuddy.context.fetchProviderModels('builtin', codebuddyId);
++  assert.equal(codebuddy.registryRefreshes(), 0);
++  assert.equal(codebuddy.nodes.modelPicker.classList.has('is-open'), true);
++  assert.equal(codebuddy.context.modelPickerState.models[0], codebuddyRows[0]);
++  assert.deepEqual(codebuddy.requests[0].slice(0, 2), ['POST', '/api/providers/fetch-models']);
++  assert.equal(codebuddy.requests[0][2].provider_id, codebuddyId);
++
++  const codex = setupSettingsPicker([], { models: [{ id: 'gpt-6.3-astra' }], cached: true });
++  await codex.context.fetchProviderModels('builtin', 'builtin_codex');
++  assert.equal(codex.registryRefreshes(), 1);
++  assert.equal(codex.nodes.modelPicker.classList.has('is-open'), false);
++  assert.equal(codex.toasts.at(-1), 'Codex 暂时无法拉取，已显示本机目录');
++});
++
++test('设置选择器显示并转义积分系数，确认后保留新增模型的目录元数据', () => {
++  const { context, nodes } = setupSettingsPicker();
++  const rows = [{ ...codebuddyRows[0], credits: '<0.29x>' }, codebuddyRows[1]];
++  context.openModelPicker('builtin', codebuddyId, rows);
++  assert.ok(nodes.modelPickerList.innerHTML.includes('title="CodeBuddy 积分花费系数">&lt;0.29x&gt;</span>'));
++  assert.equal(nodes.modelPickerList.innerHTML.match(/provider-credit-badge/g).length, 1);
++  for (const row of rows) context.togglePickModel(row.id, true);
++  context.confirmModelPicker();
++  const saved = context.collectBuiltinModels()[codebuddyId];
++  assert.equal(saved.length, 2);
++  for (const [index, row] of rows.entries()) {
++    assert.equal(saved[index].key, row.key);
++    assert.equal(saved[index].model, row.id);
++    assert.equal(saved[index].credits, row.credits);
++    assert.equal(saved[index].vision, row.vision);
++    assert.deepEqual(Array.from(saved[index].thought_levels), row.thought_levels);
++    assert.notEqual(context.builtinModels[codebuddyId][index].thought_levels, row.thought_levels);
++  }
++});
++
++test('应用原勾选时刷新保留模型的资料，并保留自定义键和目录外模型', () => {
++  const existing = [
++    { key: '自定义名', model: 'hy4flash', type: 'chat', vision: true, credits: '1x', thought_levels: ['low'] },
++    { key: '旧模型', model: 'older', type: 'chat', vision: false, credits: '2x', thought_levels: ['max'] },
++  ];
++  const { context } = setupSettingsPicker(existing);
++  const refreshed = { ...codebuddyRows[1], thought_levels: [] };
++  context.openModelPicker('builtin', codebuddyId, [codebuddyRows[0], refreshed]);
++  const [, recent, missing] = context.modelPickerState.models;
++  assert.equal(recent, refreshed);
++  assert.equal(missing.key, existing[1].key);
++  assert.equal(missing.type, existing[1].type);
++  assert.equal(missing.vision, existing[1].vision);
++  assert.equal(missing.credits, existing[1].credits);
++  assert.deepEqual(Array.from(missing.thought_levels), existing[1].thought_levels);
++  assert.equal(context.modelPickerState.picked[recent.id], true);
++  assert.equal(context.modelPickerState.picked[missing.id], true);
++  context.confirmModelPicker();
++  const saved = context.collectBuiltinModels()[codebuddyId];
++  assert.equal(saved.length, 2);
++  assert.equal(saved[0].key, existing[0].key);
++  assert.equal(saved[0].credits, '');
++  assert.equal(saved[0].vision, false);
++  assert.deepEqual(Array.from(saved[0].thought_levels), []);
++  assert.equal(saved[1].key, existing[1].key);
++  assert.equal(saved[1].credits, existing[1].credits);
++  assert.deepEqual(Array.from(saved[1].thought_levels), existing[1].thought_levels);
++  assert.equal(existing[0].vision, true);
++});
++
++test('首次确认未勾选时保存空列表，关闭选择器时保留原设置', () => {
++  const { context } = setupSettingsPicker();
++  context.openModelPicker('builtin', codebuddyId, codebuddyRows);
++  context.closeModelPicker();
++  assert.equal(Object.hasOwn(context.collectBuiltinModels(), codebuddyId), false);
++  context.openModelPicker('builtin', codebuddyId, codebuddyRows);
++  context.confirmModelPicker();
++  const saved = context.collectBuiltinModels();
++  assert.equal(Object.hasOwn(saved, codebuddyId), true);
++  assert.equal(saved[codebuddyId].length, 0);
++});
++
++test('新增模型遇到保留项的自定义键时，保存的所有模型键仍然唯一', () => {
++  const [glm, hy4] = codebuddyRows;
++  const fallback = codebuddyId + '::' + glm.id;
++  const existing = [
++    { key: ' ' + glm.key + ' ', model: 'old-glm' },
++    { key: fallback, model: 'custom-1' },
++    { key: fallback + ' #2', model: 'custom-2' },
++    { key: hy4.key, model: 'old-hy4' },
++  ];
++  const { context } = setupSettingsPicker(existing);
++  context.openModelPicker('builtin', codebuddyId, codebuddyRows);
++  context.togglePickModel(glm.id, true);
++  context.togglePickModel(hy4.id, true);
++  context.confirmModelPicker();
++  const saved = context.collectBuiltinModels()[codebuddyId];
++  assert.deepEqual(Array.from(saved, row => row.model), [...existing.map(row => row.model), glm.id, hy4.id]);
++  assert.deepEqual(Array.from(saved, row => row.key), [
++    ...existing.map(row => row.key.trim()), fallback + ' #3', codebuddyId + '::' + hy4.id,
++  ]);
++});
++
++test('设置页模型选择弹窗和积分系数徽标具备日间模式样式覆盖', () => {
++  assert.match(settingsHtml, /body\[data-theme="light"\]\s+\.model-picker-panel\s*\{/);
++  assert.match(settingsHtml, /body\[data-theme="light"\]\s+\.catalog-picker-item\s*\{/);
++  assert.match(settingsHtml, /body\[data-theme="light"\]\s+\.provider-credit-badge\s*\{[^}]*background:/s);
++});
+diff --git a/aion-chat/test_model_transport_settings_ui.js b/aion-chat/test_model_transport_settings_ui.js
+index 1716e04..77ea325 100644
+--- a/aion-chat/test_model_transport_settings_ui.js
++++ b/aion-chat/test_model_transport_settings_ui.js
+@@ -59,7 +59,8 @@ async function testSettingsLoadWithoutWaitingForModels() {
+     refreshMediaCacheStatus() {},
+   };
+   const imageUi = source.match(/function updateImageGenProviderUi\(\) \{[\s\S]*?\n\}/)[0];
+-  vm.runInNewContext(imageUi + '\n' + initSource, initContext);
++  const codeBuddyUi = source.match(/function updateCodeBuddyStripPromptSummary\(\) \{[\s\S]*?\n\}/)[0];
++  vm.runInNewContext([imageUi, codeBuddyUi, initSource].join('\n'), initContext);
+   await new Promise(resolve => setImmediate(resolve));
+   assert.equal(initContext.builtinProviderKeys.builtin_gemini, saved.gemini_key,
+     'Saved keys should display even while model discovery is pending');
+diff --git a/aion-chat/test_settings_startup.js b/aion-chat/test_settings_startup.js
+index 3e6966e..e4c84d4 100644
+--- a/aion-chat/test_settings_startup.js
++++ b/aion-chat/test_settings_startup.js
+@@ -29,25 +29,32 @@ test('哨兵备援按线路区分同名视觉模型，失效值隐藏内部编
+   assert.equal(backup.options.at(-1).value, key);
+ });
+ 
+-function harness() {
+-  const nodes = new Map(), calls = [], notices = [];
++function harness(settings = {}) {
++  const nodes = new Map(), calls = [], notices = [], saves = [];
+   let resolveModels, rejectModels, renders = 0;
+   const pending = new Promise((resolve, reject) => { resolveModels = resolve; rejectModels = reject; });
+   const saved = { sentinel_backup_route: 'saved-model', model_transport_modes: { 'saved-model': 'safe_live' },
+-    custom_model_routes: [{ id: 'saved-route', name: 'saved name', models: [] }] };
++    custom_model_routes: [{ id: 'saved-route', name: 'saved name', models: [] }], ...settings };
+   const ctx = {
+     ModelPicker: { bind() {} },
+     $: id => { if (!nodes.has(id)) nodes.set(id, { value: '', style: {}, textContent: '', innerHTML: '' }); return nodes.get(id); },
+     providerRegistry: [], modelTransportRows: [], savedModelTransportModes: {},
+     builtinProviderKeys: {}, builtinModels: {}, builtinTouched: {}, customModelRoutes: [],
+-    api: async (_, url) => {
++    api: async (method, url, body) => {
+       calls.push(url);
++      if (method === 'PUT' && url === '/api/settings') {
++        saves.push(body);
++        return { ok: true };
++      }
+       if (url === '/api/models') return pending;
+       if (url === '/api/settings') return saved;
+       if (url === '/api/providers') return { providers: [{ id: 'builtin_test' }] };
+       throw new Error(url);
+     },
+     normalizeRoutesForUi: routes => routes,
++    collectCustomRoutes: () => ctx.customModelRoutes,
++    currentRouteCollapsedState: () => ({}), collectBuiltinModels: () => ({}), collectProviderEnabled: () => ({}),
++    renderProviderList() {}, refreshProviderPickSelects() {},
+     renderCustomRoutes() { renders++; },
+     renderModelTransportModes() {}, renderProviderPickOptions() {}, updateEmbeddingProviderUi() {},
+     renderStudioPresets() {}, updateImageGenProviderUi() {}, updateEmbeddingGeminiModelUi() {}, setMimoCloneStatus() {},
+@@ -55,14 +62,45 @@ function harness() {
+     refreshPhoneScreenStatus() {}, refreshFloatingChatStatus() {}, refreshLocalAsrMode() {}, refreshMediaCacheStatus() {},
+     ActorNames: { load: async () => {}, get: role => role }, showToast: message => notices.push(message), console,
+   };
++  ctx.$('sentinelRouteInput').selectedOptions = [];
+   ctx.$('sentinelBackupInput').options = [{value: '', textContent: '不备援'}];
+   vm.createContext(ctx);
+-  vm.runInContext(extract('collectModelTransportModes') + '\n' + extract('loadSettingsModelCatalog'), ctx);
++  vm.runInContext(['collectModelTransportModes', 'loadSettingsModelCatalog', 'updateCodeBuddyStripPromptSummary',
++    'saveSettings', 'refreshProviderRegistry'].map(extract).join('\n'), ctx);
+   const start = html.indexOf('(async function init()');
+   vm.runInContext(html.slice(start, html.indexOf('\nasync function saveSettings()', start)), ctx);
+-  return { ctx, calls, notices, resolveModels, rejectModels, renders: () => renders };
++  return { ctx, calls, notices, saves, resolveModels, rejectModels, renders: () => renders };
+ }
+ 
++test('CodeBuddy 提示词模式加载已保存值，切换摘要并随设置保存', async () => {
++  const standard = '标准官方模式（保留官方提示词与工具声明，推荐）';
++  const stripped = '精简去壳模式（剥离官方提示词与内置工具）';
++  assert.match(html, /<input type="checkbox" id="codebuddyStripPromptInput" onchange="updateCodeBuddyStripPromptSummary\(\)"/);
++  const defaultSettings = harness();
++  const savedSettings = harness({ codebuddy_strip_prompt: true });
++  await tick();
++  assert.equal(defaultSettings.ctx.$('codebuddyStripPromptInput').checked, false);
++  assert.equal(defaultSettings.ctx.$('codebuddyStripPromptSummary').textContent, standard);
++  const { ctx, saves } = savedSettings;
++  const input = ctx.$('codebuddyStripPromptInput');
++  const summary = ctx.$('codebuddyStripPromptSummary');
++  assert.equal(input.checked, true);
++  assert.equal(summary.textContent, stripped);
++
++  input.checked = false;
++  ctx.updateCodeBuddyStripPromptSummary();
++  assert.equal(summary.textContent, standard);
++  await ctx.saveSettings();
++  input.checked = true;
++  ctx.updateCodeBuddyStripPromptSummary();
++  assert.equal(summary.textContent, stripped);
++  await ctx.saveSettings();
++  assert.deepEqual(saves.map(body => body.codebuddy_strip_prompt), [false, true]);
++  defaultSettings.resolveModels([]);
++  savedSettings.resolveModels([]);
++  await tick();
++});
++
+ test('saved routes render while model catalog is still pending, with saved selections safe to save', async () => {
+   const h = harness();
+   await tick();

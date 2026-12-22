@@ -1,4 +1,4 @@
-"""CodeBuddy CLI discovery and the tool-free ACP companion profile."""
+"""CodeBuddy CLI discovery and ACP companion profiles."""
 
 import asyncio
 import json
@@ -10,27 +10,41 @@ import time
 from pathlib import Path
 
 
-COMPANION_AGENT = 'codebuddy-companion'
 CHAT_WORKSPACE = Path(__file__).parent / 'data' / 'codebuddy-workspace'
 COMPANION_PROMPT = (
     'You are a personal assistant responding directly to the user. Follow the supplied '
     'persona, relationship, language, memories, and recent messages naturally. '
     'Use the provided text protocols when appropriate; the application handles execution '
     'and returns results. Reply directly in character without extra acknowledgements, '
-    'status reports, or unrequested planning. Never call tools, inspect files, or mention '
-    'internal tooling.'
+    'status reports, or unrequested planning. Use ViewImage only when the CLI relays an '
+    'image attachment and supplies its path. Never call any other tool or inspect other '
+    'files. If a tool is unavailable or denied, continue the conversation in character '
+    'without mentioning tool names, permissions, or internal diagnostics.'
 )
-# CodeBuddy treats an empty tools list as the full default toolset for a main
-# agent. Whitelist the platform-injected SendMessage only, deny every tool at
-# the permission layer, and reject any tool_call update in codebuddy_acp.
+COMPANION_AGENT = 'codebuddy-companion'
 COMPANION_AGENTS = json.dumps({
-    COMPANION_AGENT: {
-        'description': 'Personal companion replying in character.',
-        'prompt': COMPANION_PROMPT,
-        'tools': ['SendMessage'],
-    },
+    COMPANION_AGENT: {'description': 'Personal companion replying in character.', 'prompt': COMPANION_PROMPT},
 }, ensure_ascii=False)
-CHAT_SETTINGS_JSON = json.dumps({'permissions': {'deny': ['*']}})
+
+# CodeBuddy 2.191.3 built-in tool enum. Keep in sync with the standalone lounge.
+# Read, Bash and ViewImage rules are set below because they use argument patterns.
+_OTHER_BUILTIN_TOOLS = (
+    'LS', 'Write', 'Edit', 'MultiEdit', 'NotebookRead', 'NotebookEdit', 'BashOutput', 'KillShell',
+    'Glob', 'Grep', 'TodoWrite', 'SaveMemory', 'MemoryUpdate', 'MemoryRecall', 'WebFetch',
+    'WebSearch', 'Agent', 'TaskOutput', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
+    'TaskStop', 'EnterPlanMode', 'ExitPlanMode', 'SlashCommand', 'Skill', 'AskUserQuestion',
+    'AskUserForStructuredInput', 'LSP', 'StructuredOutput', 'ImageGen', 'ToolSearch', 'ImageEdit',
+    'Artifact', 'ArtifactControl', 'LibraryUpload', 'TeamCreate', 'TeamDelete', 'SendMessage',
+    'MessageColleague', 'SpeakInChannel', 'ChannelTasks', 'CreateChannel', 'CreateColleague',
+    'ListColleagues', 'ManageChannel', 'DeleteColleague', 'ManageColleague', 'SendUserMessage',
+    'EnterWorktree', 'LeaveWorktree', 'CronCreate', 'CronDelete', 'CronList', 'DeferExecuteTool',
+    'WeChatReply', 'WeComReply', 'WeComChannel', 'PushNotification', 'DelegateTool', 'PowerShell',
+    'SkillManage', 'Component', 'Mods', 'ComputerUse', 'ComputerProvider', 'RemoteHostContext',
+    'RemoteHostAutomation', 'ListMcpResources', 'ReadMcpResource', 'WaitForMcpServers', 'Workflow',
+    'VideoGen', 'AudioTranscribe', 'ReportFindings', 'Monitor', 'ListAgents', 'InspectSelf',
+    'InterruptAgent', 'CreateGoal', 'GetGoal', 'UpdateGoal', 'Compact', 'REPL', 'A2AGetAgentCard',
+    'A2ASendMessage', 'A2AGetTask', 'A2ACancelTask',
+)
 CATALOG_TTL = 6 * 3600
 _CATALOG_RETRY = 300
 _catalog = []
@@ -102,17 +116,44 @@ def _process_options(**env):
     return options
 
 
-def build_acp_command(binary, *, companion=True):
+def blob_dir():
+    config_dir = (os.environ.get('CODEBUDDY_CONFIG_DIR') or '').strip()
+    return (Path(config_dir) if config_dir else Path.home() / '.codebuddy') / 'blobs'
+
+
+def is_relayed_image_path(image_path):
+    if not isinstance(image_path, str) or not image_path:
+        return False
+    try:
+        path = Path(image_path)
+        if not path.is_absolute() or '..' in path.parts:
+            return False
+        root = blob_dir().resolve(strict=True)
+        resolved = path.resolve(strict=True)
+        return resolved.is_file() and root in resolved.parents
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def build_acp_command(binary, *, companion=True, allow_view_image=False, workspace=CHAT_WORKSPACE, strip_prompt=False):
+    deny = ['Bash(**)', *_OTHER_BUILTIN_TOOLS]
+    permissions = {'deny': deny}
+    if allow_view_image and not strip_prompt:
+        cwd = Path(workspace).resolve().as_posix()
+        deny.extend([f'Read({cwd}/**)', f'ViewImage({cwd}/**)'])
+        permissions['allow'] = [f'ViewImage({blob_dir().absolute().as_posix()}/**)']
+    else:
+        deny.extend(['Read(**)', 'ViewImage'])
     command = [
         *binary, '--acp',
         '--permission-mode', 'dontAsk',
-        '--settings', CHAT_SETTINGS_JSON,
-        '--strict-mcp-config',
-        '--setting-sources', '',
-        '--no-session-persistence',
+        '--strict-mcp-config', '--setting-sources', 'none', '--no-session-persistence',
+        '--settings', json.dumps({'permissions': permissions, 'enableModelOptimization': {'enabled': False}}),
     ]
-    if companion:
-        command += ['--agent', COMPANION_AGENT, '--agents', COMPANION_AGENTS]
+    if strip_prompt:
+        command += ['--tools', '', '--agent', COMPANION_AGENT, '--agents', COMPANION_AGENTS]
+    elif companion:
+        command += ['--append-system-prompt', COMPANION_PROMPT]
     return command
 
 
